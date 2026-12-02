@@ -30,6 +30,26 @@ kept in `.context/chat-infra/` by the SessionStart hook (`.claude/hooks/load-des
 - Deploys: merging to `main` builds the image and opens a "Deploy auth-service" PR in chat-infra.
   Changes to `k8s/auth.yaml` (env vars, init containers) are chat-infra PRs.
 
+## E2E
+No automated e2e suite yet. `uv run pytest` already calls the app in-process against real Postgres + Redis
+(integration tests); e2e here means the running service over HTTP, the way the app calls it (Mac):
+```bash
+cd "$(git rev-parse --show-toplevel)"
+cp -n .env.example .env                 # ENVIRONMENT=dev, SMS_PROVIDER=fake, local Postgres/Redis
+docker compose up -d                    # Postgres :5432, Redis :6379
+uv run alembic upgrade head
+uv run uvicorn auth_service.main:app --port 8001 > /tmp/auth-e2e.log 2>&1 &   # 8000 may be the owner's
+curl -s -X POST localhost:8001/auth/otp/request -H 'content-type: application/json' \
+  -d '{"phone":"+972509999001"}'
+grep '"fake sms' /tmp/auth-e2e.log | tail -1   # dev only: the fake sender logs the code
+curl -s -X POST localhost:8001/auth/otp/verify -H 'content-type: application/json' \
+  -d '{"phone":"+972509999001","code":"<code>","device":{"platform":"android"}}'
+pkill -f 'uvicorn auth_service.main:app --port 8001'
+```
+Then `register`, `token/refresh`, `devices`, `logout` with the returned tokens (API: README §8). Use a new
+`+97250999XXXX` number per test (rate limits); `docker compose exec redis redis-cli -n 0 flushdb` resets them.
+Failure cases: `docker compose stop redis` (otp/request → 503), `FAKE_SMS_DAILY_CAP=1` (→ 503 + Retry-After).
+
 ## Keeping the design current
 If a change affects another service, a contract (tokens, claims, JWKS, API conventions), a database, the infra
 or a decision in PLAN.md, update `.context/chat-infra/docs/ARCHITECTURE.md` / `PLAN.md` on a branch there
