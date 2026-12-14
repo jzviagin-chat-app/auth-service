@@ -6,7 +6,9 @@ service (chat-service first) uses to know **who** is calling and **from which de
 > **Status: sign-up, login, sessions.** `POST /auth/otp/request` sends real SMS codes (Global SMS),
 > `otp/verify` + `register` log users in with access + refresh tokens, `token/refresh` keeps them logged in,
 > `logout` and `devices` sign devices out, every request is traced (OpenTelemetry → Tempo) and counted
-> (`/metrics` for Prometheus). Next: the dummy Expo app (see [Build plan](#13-build-plan)).
+> (`/metrics` for Prometheus). For chat-service (phase 9): each user's device list in the shared Redis
+> (plus `GET /internal/users/{id}/devices`) and a "close device" push to the gateway on sign-out.
+> Next: the dummy Expo app (see [Build plan](#13-build-plan)).
 
 ---
 
@@ -99,13 +101,15 @@ auth-service/
 │   ├── env.py              # reads DATABASE_URL, uses our models' metadata
 │   ├── script.py.mako      # template for new migration files
 │   └── versions/           # one file per migration (0001 tables, 0002 sms_daily_usage,
-│                           #   0003 registration token, 0004 device role)
+│                           #   0003 registration token, 0004 device role, 0005 refresh tokens,
+│                           #   0006 device_cache_dirty)
 ├── src/auth_service/
 │   ├── main.py             # app factory: create_app(), lifespan (startup/shutdown), routers
 │   ├── config.py           # Settings from env vars (pydantic-settings), get_settings()
 │   ├── api/                # HTTP layer
 │   │   ├── health.py       #   /healthz, /auth/healthz
 │   │   ├── metrics.py      #   /metrics (Prometheus; not under /auth, so not public)
+│   │   ├── internal.py     #   /internal/users/{id}/devices for chat-service (not under /auth either)
 │   │   ├── router.py       #   mounts all feature routers under /auth
 │   │   ├── errors.py       #   the {"error", "message"} shape for every error
 │   │   ├── deps.py         #   dependencies routes receive (DbSession, OtpContextDep, LoginContextDep,
@@ -125,12 +129,15 @@ auth-service/
 │   │   ├── cleanup.py      #   hourly job: old OTP rows, long-revoked devices, old refresh tokens
 │   │   ├── rate_limit.py   #   per-phone / per-IP limits in Redis
 │   │   ├── revocation.py   #   signing a device out (the one place), publishing it in the shared Redis, resync
+│   │   ├── device_lists.py #   users' device lists in the shared Redis: per-user lock, dirty rows, write step
+│   │   ├── gateway_channel.py # the "close device" message to chat-service's gateway (names in one place)
 │   │   ├── keys.py         #   Ed25519 signing keys, kid (RFC 7638 thumbprint), JWKS document
 │   │   ├── tokens.py       #   issue / verify access tokens (JWT, EdDSA)
 │   │   └── sms.py          #   SmsSender interface, FakeSmsSender, GlobalSmsSender, make_sms_sender()
 │   ├── db/
 │   │   ├── engine.py       #   connection pool + sessions (Database class)
 │   │   ├── models.py       #   tables
+│   │   ├── device_writes.py #  refuses writes to `devices` outside device_change (a hook on every query)
 │   │   └── repos.py        #   data access functions (the only SQL)
 │   └── core/
 │       ├── logging.py      #   JSON logs to stdout (with trace_id inside a request)
@@ -148,6 +155,8 @@ auth-service/
     ├── test_otp_verify.py  # POST /auth/otp/verify + /auth/register against real Postgres
     ├── test_refresh.py     # POST /auth/token/refresh: rotation, lost replies, reuse, cleanup
     ├── test_devices.py     # CurrentDevice, logout, devices list/remove, revoked devices in Redis
+    ├── test_device_lists.py # device lists in Redis, /internal/users/{id}/devices, sign-out push
+    ├── test_device_change.py # device_change and the hook that refuses device writes outside it
     ├── test_tokens.py      # signing keys, access tokens, jwks.json
     ├── test_tracing.py     # spans per request/query/command, trace_id in logs, no secrets in spans
     ├── test_metrics.py     # /metrics, counts by route template and outcome, no secrets in metrics
@@ -198,7 +207,10 @@ automatically. `CurrentDevice` gives a route the logged-in caller the same way:
 **Startup** (`main.py`):
 1. `create_app()` reads `Settings`, sets up JSON logging and mounts the routers.
 2. `lifespan()` runs once per process. Before `yield`: create the DB pool (it connects lazily, on
-   the first query). After `yield` (shutdown, e.g. a rolling deploy): close the pool cleanly.
+   the first query), the Redis clients, and start the background loops (cleanup, resync). After
+   `yield` (shutdown, e.g. a rolling deploy): stop the loops gracefully (`core/background.py`: a flag
+   is set, each loop finishes the round it is in and returns, a sleeping one wakes at once; only a
+   loop still busy after 5 s is cancelled, so none is cut off mid-query), then close the pool.
 
 **Settings** (`config.py`): every field comes from an env var with the same name (`DATABASE_URL` →
 `database_url`). The types are validated at startup, so a typo fails immediately with a clear error.
@@ -233,7 +245,11 @@ only go up and restart from 0 with the pod; queries use `rate()` / `increase()`,
 - `auth_otp_requests_total{outcome}` (`sent`, `rate_limited_<limit>`, `daily_cap`, `send_failed`, …),
   `auth_sms_sent_total{provider, result}`, `auth_logins_total{outcome}` (verify + register),
   `auth_refresh_total{outcome}` (`rotated`, `retried`, `reused`, reject reasons),
-  `auth_devices_revoked_total{reason}` (counted after the commit), `auth_job_runs_total{job, result}`
+  `auth_devices_revoked_total{reason}` (counted after the commit),
+  `auth_device_list_writes_total{trigger, result}` (`change` / `loop` / `endpoint`, `ok` / `error` /
+  `skipped` while the circuit breaker is open),
+  `auth_signout_push_total{result}` (`published`, `no_receiver`, `not_connected`, `error`),
+  `auth_job_runs_total{job, result}`
   (cleanup, resync: a loop that keeps failing shows up).
 - Plus the library's own `process_*` (memory, CPU, open files) and `python_gc_*`.
 
@@ -271,8 +287,9 @@ Example queries: `sum by (route) (rate(http_requests_total{app="auth"}[5m]))`,
   (this device only) and deletes it on use, expiry, back or sign-in, so a restart doesn't cost a new SMS.
 - **Refresh (`services/refresh.py`):** `token/refresh {refresh_token}` → a new access token and a new
   refresh token. Every login creates a new device, so **the device is the chain**: no family ids, and
-  "kill the chain" = sign the device out (`devices.revoked_at`). Each refresh locks the device row, so
-  refreshes of one device run one at a time (on any pod). A token is *waiting* (handed out, never used),
+  "kill the chain" = sign the device out (`devices.revoked_at`). Each refresh first takes the user's
+  lock (the one lock rule, below), so refreshes of one device run one at a time (on any pod), then reads
+  the device and the token again, seeing what a refresh before it committed. A token is *waiting* (handed out, never used),
   *current* (used) or *discarded* (replaced):
   - waiting token → it becomes current; every other token of the device is discarded;
   - current token again → the reply was lost (a tunnel, a crash): one more waiting token, the others stay
@@ -295,8 +312,9 @@ Example queries: `sum by (route) (rate(http_requests_total{app="auth"}[5m]))`,
 - **Signing a device out** (`devices.revoked_at`): logout, the primary removing a linked device, a new SMS
   login replacing the primary, refresh-token reuse. All four go through one function,
   `services/revocation.revoke_device` (the only caller of `repos.revoke_device`, the only SQL that sets
-  `revoked_at`); it never commits, so a login can revoke the old phone in the same transaction that
-  creates the new one. Its refresh tokens stop at once (refresh reads the device), auth's endpoints
+  `revoked_at`); it never commits (the `device_change` block below does), so a login can revoke the
+  old phone in the same transaction that creates the new one. Logout passes the owner it already knows
+  (the access token's `sub`, or `remove_device`'s ownership check): no extra lookup. Its refresh tokens stop at once (refresh reads the device), auth's endpoints
   refuse its access token at once, and chat-service learns it from Redis:
 - **Revoked devices for chat-service** (`services/revocation.py`, decided 2026-11-02): `revoke_device`
   remembers the device on the session (`session.info`); a SQLAlchemy `after_commit` listener then starts
@@ -307,6 +325,52 @@ Example queries: `sum by (route) (rate(http_requests_total{app="auth"}[5m]))`,
   ~1 s in total) doesn't fail the request: every pod rewrites the keys of all devices revoked in the
   last 17 min each minute, plus a marker `revoked:synced` (expires after 3 min), so a Redis restart is
   refilled within a minute and a missing marker tells chat-service the list may be incomplete.
+- **Sign-out push to the gateway** (`services/gateway_channel.py`, ARCHITECTURE §5.1/§5.3): in the same
+  background task, right after the revoked key is written (also when that write failed), auth reads
+  `conn:<device_id>` (the gateway holding the device's socket, written by chat-service) and, if it is
+  there, publishes `{"type":"close_device","device_id":"<id>"}` on `gateway:<gateway_id>`; the gateway
+  tells the device `signed_out` and closes the socket. Not connected: nothing (the gateway checks the
+  revoked key on connect). Its own 1 s budget; a failure is only counted and logged. The resync loop
+  never pushes again.
+- **Device lists for chat-service** (`services/device_lists.py`, phase 9): `devices:<user_id>` in the
+  shared Redis = a JSON array of the user's active device ids, oldest first (`[]` when none; a blocked
+  user's devices are listed as usual), written with `EX 86400` (chat-service reads it with
+  `GETEX … EX 86400`). How it stays right:
+  - **one lock rule:** every transaction that touches a user's devices or refresh tokens (login,
+    register, logout, removing a device, every token refresh, the write step below) first takes the
+    user's lock, a Postgres advisory lock held until the transaction ends
+    (`pg_advisory_xact_lock(classid, last 32 bits of the user id)`). No device row is locked with
+    `FOR UPDATE`: one lock per user, always taken first, so nothing can deadlock. A transaction that
+    changes the devices also inserts a `device_cache_dirty` row;
+  - **one entry point**, so no step can be forgotten: every such transaction is one
+    `async with device_change(session, device_list_cache_writer, user_id):` block. It takes the lock
+    on entering (reads inside are under it). At the end, if the block changed the user's list, it
+    inserts the dirty row, commits, and runs the write step; an exception inside (or a failing
+    COMMIT) rolls everything back, writes nothing and is re-raised. Code inside never commits itself
+    (refresh-token reuse returns from the block and raises its 401 after the commit);
+  - **a check on every SQL statement** (`db/device_writes.py`, a SQLAlchemy `before_cursor_execute`
+    hook on the app's engine) enforces it: any statement that writes the `devices` table (ORM
+    objects, Core, raw SQL, bulk mappings) or deletes `users` (Postgres cascades that to their
+    devices) outside a device_change block raises `DeviceWriteOutsideDeviceChange` before it is
+    sent, in production and in tests. Inside a block it records whether the list changed: an UPDATE
+    of only `last_seen_at` (every refresh) doesn't, so a normal refresh or a logout of a signed-out
+    device writes nothing to Redis. No function names are involved, so new code can't go around
+    it. One exception, by its shape: the cleanup job's `DELETE FROM devices WHERE revoked_at < …`
+    (rows already signed out) is allowed anywhere;
+  - after the commit, before replying, the **write step**: a new short transaction takes the lock,
+    reads the active ids fresh, `SET`s the key (200 ms at most, `DEVICE_LIST_WRITE_TIMEOUT_SECONDS`) and
+    on success deletes the dirty row. Redis down or slow: the dirty row stays, a warning is logged, the
+    request still succeeds;
+  - a **circuit breaker** (the `circuitbreaker` library) guards that `SET`: after 3 failures in a row
+    it opens and for 5 s every write is skipped without touching Redis (counted as `skipped`; the dirty
+    row stays, the endpoint below still answers from Postgres); then calls go through again, the first
+    success closes it. Why: a write step holds a database connection while it waits, and a hanging
+    Redis must not tie up the pool (10 connections per pod);
+  - each minute the resync loop rewrites the oldest 500 dirty users the same way (it stops at the
+    first Redis failure; next round goes on).
+
+  Under the lock the read sees the latest committed change, so the last write always holds the newest
+  list. Changes take the lock too, or a write step could delete the dirty row a newer change relies on.
 - **Who manages devices (WhatsApp model):** only the primary lists devices and removes linked ones; a
   linked device can only log itself out; the primary leaves by logout or a new SMS login. What a primary
   logout or replacement does to linked devices is decided in step 10.
@@ -336,6 +400,7 @@ and mobile apps don't handle cookies well. Why not one long-lived JWT: it can't 
 |---|---|---|---|
 | GET | `/healthz`, `/auth/healthz` | – | Health checks ✅ |
 | GET | `/metrics` | – (inside the cluster only) | Prometheus metrics ✅ |
+| GET | `/internal/users/{user_id}/devices` | `X-Internal-Token` (inside the cluster only) | A user's active device ids, for chat-service ✅ |
 | POST | `/auth/otp/request` | – | Send an SMS code ✅. Same `202` for every number, registered or not. Rate limited (below) |
 | POST | `/auth/otp/verify` | – | Check the code → logged in, or registration required ✅ |
 | POST | `/auth/register` | registration token | New number: display name → user + device + token ✅ |
@@ -389,7 +454,7 @@ Flow (`api/otp.py` → `services/otp.py`):
 | `400 invalid_phone` / `422 invalid_request` | Bad number / malformed body (the code must be 6 digits) |
 | `400 unsupported_platform` | `platform` is `web`: SMS login is for phones only (nothing is used up) |
 | `403 account_blocked` | The user's status is `blocked` (the code is used up) |
-| `409 login_conflict` | Another login of the same user won a race twice in a row; retry with the same code (nothing is used up) |
+| `409 login_conflict` | A last guard; shouldn't happen: the new phone would be a second active primary (only possible if some code changed devices without the user's lock). Nothing is used up; retrying with the same code is safe |
 | `503 tokens_unavailable` | No signing key or OTP pepper configured (nothing is used up) |
 
 Only the **newest** code for a number counts: a resend cancels the previous one. The challenge row is locked
@@ -441,6 +506,19 @@ is blocked. `503 tokens_unavailable`: no signing key configured.
 | `403 action_not_allowed` | The caller isn't the primary, or `id` is the caller itself (log out instead) |
 | `404 not_found` | No such device of this user (another user's device answers the same) |
 
+**`GET /internal/users/{user_id}/devices`** (header `X-Internal-Token`; for chat-service when
+`devices:<user_id>` is missing from the shared Redis). Not under `/auth`, so the ingress never routes it
+here (like `/metrics`), and not in the API docs.
+
+| Answer | When |
+|---|---|
+| `200 {"device_ids": ["…", "…"]}` | The user's active devices, oldest first; `[]` for an unknown user. Read under the user's lock and written to `devices:<user_id>` too (still 200 if that write fails) |
+| `401 unauthorized` | `X-Internal-Token` missing or not one of `INTERNAL_API_TOKENS` (compared in constant time) |
+| `422 invalid_request` | `user_id` isn't a UUID |
+| `429 {"error": "rate_limited", "message", "retry_after_seconds": 1}` + `Retry-After: 1` | More than `INTERNAL_DEVICE_LOAD_MAX_PER_SECOND` (50) loads this second on this pod (checked after the token). In memory on purpose: it matters most when Redis is down |
+
+The token is never logged, traced or counted (`test_the_internal_token_is_never_traced_logged_or_counted`).
+
 **Client IP:** `request.client.host` comes from `X-Forwarded-For`, believed only from `TRUSTED_PROXIES`
 (the ingress in the pod network `10.42.0.0/16`). HAProxy appends to whatever the client sent, so the app
 takes the rightmost untrusted address (uvicorn's `ProxyHeadersMiddleware`, added in `create_app()`;
@@ -450,7 +528,8 @@ the Dockerfile runs uvicorn with `--no-proxy-headers`).
 
 In `db/models.py`; migration `0001_initial.py` creates the first three tables, `0002_sms_daily_usage.py` the cap,
 `0003_registration_token.py` the registration-token columns, `0004_device_role.py` `devices.role` + the
-one-active-primary index, `0005_refresh_tokens.py` the refresh tokens.
+one-active-primary index, `0005_refresh_tokens.py` the refresh tokens, `0006_device_cache_dirty.py` the
+users whose device list in Redis may be stale.
 IDs are UUIDv7 generated by the app (no database default). All times are `timestamptz`.
 
 | Table | Key columns | Notes |
@@ -459,11 +538,13 @@ IDs are UUIDv7 generated by the app (no database default). All times are `timest
 | `devices` ✅ | `id uuid PK`, `user_id FK → users ON DELETE CASCADE`, `platform` (`ios`/`android`/`web`), `role` (`primary`/`linked`, default `primary`), `name`, `created_at`, `last_seen_at`, `revoked_at`; partial unique index `(user_id) WHERE role = 'primary' AND revoked_at IS NULL` | One row per app installation (a login). At most one active primary per user, enforced by Postgres. `last_seen_at` is set at login and on every token refresh, never per API call (it is *not* chat's "last seen" presence, which chat-service will own). Revoked rows are deleted after 30 days. `public_key` added with E2E |
 | `otp_challenges` ✅ | `id`, `phone_e164`, `code_hash bytea`, `created_at`, `expires_at`, `attempts`, `consumed_at`, `request_ip inet`, `registration_token_hash bytea UNIQUE`, `registration_expires_at`; index `(phone_e164, created_at)` | Keyed by phone, not user: the code is sent before the user exists. Valid 5 min, max 5 attempts, single use; rows deleted after 24 h. A right code for a new number stores the registration token's hash here (migration 0003) |
 | `refresh_tokens` ✅ | `id uuid PK`, `device_id FK → devices ON DELETE CASCADE` (indexed), `token_hash bytea UNIQUE`, `created_at`, `expires_at`, `used_at`, `discarded_at` | SHA-256 of the token only. Waiting = `used_at` empty; current = used, not discarded; discarded = replaced. Rules in §7 |
+| `device_cache_dirty` ✅ | `user_id uuid PK FK → users ON DELETE CASCADE`, `created_at` | Users whose `devices:<user_id>` key in the shared Redis may be stale: inserted with a device change, deleted once the key is written; the per-minute loop rewrites what is left (§7) |
 | `sms_daily_usage` ✅ | `day date PK` (UTC), `sent int` (check `>= 0`) | Global daily SMS cap. Kept in Postgres, **not** Redis, so a Redis restart can't reset the money guard |
 
 Per-phone and per-IP rate limits live in Redis db 1 (losing them on a restart is acceptable). Revoked
-devices for chat-service live in the shared Redis db 2 (`services/revocation.py`, §7), rebuilt from
-`devices.revoked_at` every minute.
+devices and users' device lists for chat-service live in the shared Redis db 2 (`services/revocation.py`,
+`services/device_lists.py`, §7): the revoked keys are rebuilt from `devices.revoked_at` every minute, the
+device lists of `device_cache_dirty` users rewritten every minute.
 An hourly loop in every pod (`services/cleanup.cleanup_loop`, started in `main.lifespan`; harmless to run
 twice) deletes `otp_challenges` rows older than 24 h, devices revoked more than 30 days ago (their refresh
 tokens go with them), expired refresh tokens and refresh tokens discarded more than 7 days ago.
@@ -505,6 +586,11 @@ Later: `device_links` for linking secondary devices by QR code (PLAN.md, "Later"
 
 ## 11. Configuration
 
+`REDIS_URL`, `SHARED_REDIS_URL` and `INTERNAL_API_TOKENS` are **required**: without them (or with an
+empty token list) auth refuses to start, with an error naming the missing variables (never their
+values). Migrations (`alembic`, the `migrate` init container) need only `DATABASE_URL`
+(`config.MigrationSettings`). `.env.example` has plain dev-only values; the cluster's come from Secrets.
+
 | Env var | Default | Meaning |
 |---|---|---|
 | `ENVIRONMENT` | `prod` | `dev` enables `/auth/docs` |
@@ -513,9 +599,12 @@ Later: `device_links` for linking secondary devices by QR code (PLAN.md, "Later"
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | – | Where traces go (OTLP over gRPC): `http://alloy.observability.svc:4317` in the cluster. Unset → no tracing |
 | `DATABASE_URL` | – | `postgresql://user:pass@host:5432/db` (Secret `auth-db` in the cluster) |
 | `DB_POOL_SIZE` / `DB_MAX_OVERFLOW` | `5` / `5` | Connections per pod: at most 10 × 2 pods, against Postgres' `max_connections=50` |
-| `REDIS_URL` | – | `redis://redis:6379/1` in the cluster. Unset/unreachable → `otp/request` answers 503 |
-| `SHARED_REDIS_URL` | – | `redis://redis:6379/2` in the cluster: the Redis db shared by the services (revoked devices for chat-service). Unset → nothing is published |
-| `REVOKED_KEY_TTL_SECONDS` / `REVOKED_SYNC_INTERVAL_SECONDS` | `1020` / `60` | A revoked device's key lives 17 min after the revocation / how often every pod rewrites recent keys |
+| `REDIS_URL` | **required** | `redis://redis:6379/1` in the cluster. Unreachable → `otp/request` answers 503 |
+| `SHARED_REDIS_URL` | **required** | `redis://redis:6379/2` in the cluster: the Redis db shared by the services (revoked devices, device lists, sign-out pushes). Its client times out after `DEVICE_LIST_WRITE_TIMEOUT_SECONDS` |
+| `REVOKED_KEY_TTL_SECONDS` / `REVOKED_SYNC_INTERVAL_SECONDS` | `1020` / `60` | A revoked device's key lives 17 min after the revocation / how often every pod rewrites recent keys (and dirty device lists) |
+| `DEVICE_LIST_WRITE_TIMEOUT_SECONDS` | `0.2` | How long the write step after a device change waits for Redis before leaving it to the loop (also the shared Redis client's socket timeouts) |
+| `INTERNAL_API_TOKENS` | **required** (at least one) | Passwords for `/internal/*` (JSON list, from a Secret). A list so one can be rotated: add the new one, switch chat-service, remove the old |
+| `INTERNAL_DEVICE_LOAD_MAX_PER_SECOND` | `50` | Device-list loads per second per pod through `/internal/users/{id}/devices` |
 | `OTP_PEPPER` | – | Secret key for code hashes (Secret `auth-otp`). Unset → `otp/request` answers 503 |
 | `TRUSTED_PROXIES` | `["10.42.0.0/16"]` | Who may set `X-Forwarded-For` (JSON list) |
 | `OTP_TTL_SECONDS` / `OTP_RESEND_COOLDOWN_SECONDS` | `300` / `60` | Code lifetime / resend cooldown |
@@ -568,6 +657,9 @@ uv run alembic upgrade head      # bring your dev database to the latest migrati
 Database tests run only when `TEST_DATABASE_URL` is set, and the OTP tests also need `TEST_REDIS_URL` (both are
 in `.env.example`; CI sets them too). They wipe that database and Redis db 15, so these must never be the ones
 you develop against. Without them they are skipped (`uv run pytest -rs` shows why).
+The test apps don't start the background loops (tests run their rounds directly), and the test
+database gets `idle_in_transaction_session_timeout = 5s` (set by `tests/conftest.py`, on that database
+only), so a connection abandoned mid-transaction can't block the next test forever.
 
 To see traces locally: `docker compose --profile tracing up -d jaeger`, set
 `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` in `.env`, restart the app, open http://localhost:16686

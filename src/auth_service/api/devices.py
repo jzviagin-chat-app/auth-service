@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Response
 from pydantic import BaseModel
 
-from auth_service.api.deps import CurrentDevice, DbSession, RevokedDep
+from auth_service.api.deps import CurrentDevice, DbSession, DeviceListCacheWriterDep, RevokedDep
 from auth_service.api.errors import ApiError
 from auth_service.services import devices
 
@@ -62,7 +62,11 @@ async def list_devices(me: CurrentDevice, db: DbSession) -> DevicesOut:
     },
 )
 async def remove_device(
-    device_id: uuid.UUID, me: CurrentDevice, db: DbSession, revoked: RevokedDep
+    device_id: uuid.UUID,
+    me: CurrentDevice,
+    db: DbSession,
+    revoked: RevokedDep,
+    device_list_cache_writer: DeviceListCacheWriterDep,
 ) -> Response:
     """Sign out one of my linked devices. Already signed out: also 204."""
     try:
@@ -73,6 +77,7 @@ async def remove_device(
             caller_role=me.role,
             device_id=device_id,
             revoked=revoked,
+            device_list_cache_writer=device_list_cache_writer,
             now=datetime.now(UTC),
         )
     except devices.ActionNotAllowed as e:

@@ -11,6 +11,8 @@ from sqlalchemy.ext.asyncio import (
     create_async_engine,
 )
 
+from auth_service.db import device_writes
+
 
 def to_async_url(url: str) -> str:
     """The Secret holds a plain `postgresql://` URL; SQLAlchemy needs to be told to use asyncpg."""
@@ -31,6 +33,8 @@ class Database:
             # Like turning off parameter logging in Prisma/TypeORM.
             hide_parameters=True,
         )
+        # Refuse any write to the devices table outside device_change (db/device_writes.py).
+        device_writes.install(self.engine.sync_engine)
         # expire_on_commit=False: objects stay readable after commit (no surprise lazy reloads,
         # which would need an `await` in async code).
         self.sessions = async_sessionmaker(self.engine, expire_on_commit=False)

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from auth_service.core.masking import mask_phone
 from auth_service.core.metrics import LOGINS
 from auth_service.db import repos
+from auth_service.services.device_lists import DeviceListCacheWriter, device_change
 from auth_service.services.devices import (
     AccountBlocked,
     DeviceInfo,
@@ -64,6 +65,7 @@ async def verify_code(
     tokens: TokenIssuer,
     refresh: RefreshPolicy,
     revoked: RevokedDevices,
+    device_list_cache_writer: DeviceListCacheWriter,
     now: datetime,
 ) -> LoggedIn | RegistrationRequired:
     if not is_israeli_mobile(phone):
@@ -113,10 +115,12 @@ async def verify_code(
         raise AccountBlocked
 
     user_id = user.id
-    # The old phone is signed out in the same transaction (published for chat-service on commit).
-    new_device_id = await replace_primary(session, user_id, device, revoked, now)
-    refresh_token = await issue_refresh_token(session, new_device_id, refresh, now)
-    await session.commit()
+    # One transaction with the code's use: the user's lock, the old phone signed out (published for
+    # chat-service on commit), the new primary, its refresh token; then the device list is
+    # rewritten (services/device_lists.py). LoginConflict rolls it all back (the code too).
+    async with device_change(session, device_list_cache_writer, user_id):
+        new_device_id = await replace_primary(session, user_id, device, revoked, now)
+        refresh_token = await issue_refresh_token(session, new_device_id, refresh, now)
     access_token, expires_in = tokens.issue(user_id=user_id, device_id=new_device_id)
     log.info(
         "logged in",

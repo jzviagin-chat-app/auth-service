@@ -194,9 +194,8 @@ async def request_code(
     return resend_after, window
 
 
-async def resend_after(redis: Redis | None, pepper: bytes, phone: str) -> int | None:
+async def resend_after(redis: Redis, pepper: bytes, phone: str) -> int | None:
     """Seconds until `phone` may request a new code (the resend cooldown; 0: now), for the code
-    step's errors. Only reads, counts nothing. None without Redis: the app counts down itself."""
-    if redis is None:
-        return None
+    step's errors. Only reads, counts nothing. None when Redis is down: the app counts down
+    itself."""
     return await cooldown_left(redis, phone_ref(pepper, phone))

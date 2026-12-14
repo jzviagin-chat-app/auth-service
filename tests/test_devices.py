@@ -14,9 +14,10 @@ from sqlalchemy import update
 from auth_service.core.logging import JsonFormatter
 from auth_service.db import repos
 from auth_service.db.models import Device, User
+from auth_service.services.device_lists import device_change
 from auth_service.services.revocation import MARKER, device_key, revoke_device
 from auth_service.services.tokens import issue_access_token
-from tests.conftest import needs_db, needs_redis
+from tests.conftest import needs_db, needs_redis, outside_the_app
 from tests.test_otp_verify import add_code, http, ids, rows, verify
 from tests.test_refresh import logged_in, refresh
 
@@ -39,18 +40,17 @@ async def is_published(app: FastAPI, device_id: str) -> bool:
 
 
 async def add_linked_device(app: FastAPI, user_id: str) -> tuple[str, str]:
-    """A linked device by hand (QR linking is step 10); returns (device id, its access token)."""
-    async with app.state.db.session() as s:
-        device = await repos.insert_device(
-            s,
-            user_id=uuid.UUID(user_id),
-            platform="web",
-            name="browser",
-            role="linked",
-            now=datetime.now(UTC),
+    """A linked device by hand (QR linking is step 10); returns (device id, its access token).
+    Added the only allowed way, inside device_change (so its device list is rewritten too)."""
+    uid = uuid.UUID(user_id)
+    async with (
+        app.state.db.session() as s,
+        device_change(s, app.state.device_list_cache_writer, uid),
+    ):
+        device = await repos.add_device(
+            s, user_id=uid, platform="web", name="browser", role="linked", now=datetime.now(UTC)
         )
-        await s.commit()
-        device_id = device.id
+    device_id = device.id
     token, _ = issue_access_token(
         app.state.keys,
         user_id=uuid.UUID(user_id),
@@ -191,13 +191,18 @@ async def test_remove_refusals(app: FastAPI) -> None:
 
 
 async def other_users_device(app: FastAPI) -> str:
-    async with app.state.db.session() as s:
-        user = await repos.insert_user(s, phone_e164="+972501112222", display_name="Other")
-        device = await repos.insert_device(
-            s, user_id=user.id, platform="ios", name=None, role="primary", now=datetime.now(UTC)
+    user_id = uuid.uuid7()
+    async with (
+        app.state.db.session() as s,
+        device_change(s, app.state.device_list_cache_writer, user_id),
+    ):
+        await repos.insert_user(
+            s, phone_e164="+972501112222", display_name="Other", user_id=user_id
         )
-        await s.commit()
-        return str(device.id)
+        device = await repos.add_device(
+            s, user_id=user_id, platform="ios", name=None, role="primary", now=datetime.now(UTC)
+        )
+    return str(device.id)
 
 
 # ---- every revocation is published for chat-service ----
@@ -260,12 +265,19 @@ async def test_redis_failure_still_logs_out_and_resync_publishes(
 
 async def test_rolled_back_revocation_is_not_published(app: FastAPI) -> None:
     body = await logged_in(app)
-    _, device_id = ids(app, body)
+    user_id, device_id = ids(app, body)
     async with app.state.db.session() as s:
-        assert await revoke_device(
-            s, app.state.revoked, uuid.UUID(device_id), datetime.now(UTC), "test"
-        )
-        await s.rollback()
+        with pytest.raises(RuntimeError, match="undo"):
+            async with device_change(s, app.state.device_list_cache_writer, uuid.UUID(user_id)):
+                assert await revoke_device(
+                    s,
+                    app.state.revoked,
+                    user_id=uuid.UUID(user_id),
+                    device_id=uuid.UUID(device_id),
+                    now=datetime.now(UTC),
+                    reason="test",
+                )
+                raise RuntimeError("undo")  # device_change rolls back
         await s.commit()  # a later commit on the same session must not publish it either
     assert not await is_published(app, device_id)
     [device] = await rows(app, Device)
@@ -275,14 +287,21 @@ async def test_rolled_back_revocation_is_not_published(app: FastAPI) -> None:
 async def test_savepoint_does_not_publish_early(app: FastAPI) -> None:
     # Releasing a savepoint isn't a commit: nothing may reach Redis until the real commit.
     body = await logged_in(app)
-    _, device_id = ids(app, body)
+    user_id, device_id = ids(app, body)
     async with app.state.db.session() as s:
-        await revoke_device(s, app.state.revoked, uuid.UUID(device_id), datetime.now(UTC), "test")
-        async with s.begin_nested():
-            pass
-        assert not await is_published(app, device_id)
-        await s.commit()
-    assert await is_published(app, device_id)
+        async with device_change(s, app.state.device_list_cache_writer, uuid.UUID(user_id)):
+            assert await revoke_device(
+                s,
+                app.state.revoked,
+                user_id=uuid.UUID(user_id),
+                device_id=uuid.UUID(device_id),
+                now=datetime.now(UTC),
+                reason="test",
+            )
+            async with s.begin_nested():
+                pass
+            assert not await is_published(app, device_id)
+        assert await is_published(app, device_id)  # after device_change's commit
 
 
 async def test_resync_refills_redis_after_a_restart(app: FastAPI) -> None:
@@ -301,9 +320,9 @@ async def test_resync_refills_redis_after_a_restart(app: FastAPI) -> None:
 async def test_resync_skips_old_revocations(app: FastAPI) -> None:
     body = await logged_in(app)
     _, device_id = ids(app, body)
-    async with app.state.db.session() as s:
-        await s.execute(update(Device).values(revoked_at=datetime.now(UTC) - timedelta(minutes=30)))
-        await s.commit()
+    await outside_the_app(
+        "UPDATE devices SET revoked_at = $1", datetime.now(UTC) - timedelta(minutes=30)
+    )
     assert await app.state.revoked.resync(app.state.db) == 0  # its tokens expired long ago
     assert not await is_published(app, device_id)
 

@@ -45,6 +45,7 @@ async def register(body: RegisterIn, db: DbSession, ctx: LoginContextDep) -> Log
             session=db,
             tokens=ctx.tokens,
             refresh=ctx.refresh,
+            device_list_cache_writer=ctx.device_list_cache_writer,
             now=datetime.now(UTC),
         )
     except devices.UnsupportedPlatform as e:

@@ -9,6 +9,7 @@ creates an account. No HTTP here (api/ maps the exceptions) and no SQL (db/repos
 """
 
 import logging
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
@@ -20,6 +21,7 @@ from auth_service.core.masking import mask_phone
 from auth_service.core.metrics import LOGINS
 from auth_service.db import repos
 from auth_service.db.models import OtpChallenge
+from auth_service.services.device_lists import DeviceListCacheWriter, device_change
 from auth_service.services.devices import DeviceInfo, LoggedIn, add_primary, check_sms_platform
 from auth_service.services.refresh import RefreshPolicy, issue_refresh_token
 from auth_service.services.tokens import TokenIssuer
@@ -60,6 +62,7 @@ async def register(
     session: AsyncSession,
     tokens: TokenIssuer,
     refresh: RefreshPolicy,
+    device_list_cache_writer: DeviceListCacheWriter,
     now: datetime,
 ) -> LoggedIn:
     check_sms_platform(device)
@@ -84,15 +87,19 @@ async def register(
     # Single use: cleared in the same transaction that creates the user.
     challenge.registration_token_hash = None
     challenge.registration_expires_at = None
+    # The new user's id is chosen here, so device_change can take its lock before the insert
+    # (nobody else knows the id yet, so nobody waits).
+    user_id = uuid.uuid7()
     try:
-        user = await repos.insert_user(session, phone_e164=phone, display_name=display_name)
-        user_id = user.id
-        device_id = await add_primary(session, user_id, device, now)
-        refresh_token = await issue_refresh_token(session, device_id, refresh, now)
-        await session.commit()
+        async with device_change(session, device_list_cache_writer, user_id):
+            await repos.insert_user(
+                session, phone_e164=phone, display_name=display_name, user_id=user_id
+            )
+            device_id = await add_primary(session, user_id, device, now)
+            refresh_token = await issue_refresh_token(session, device_id, refresh, now)
     except IntegrityError:
-        # phone_e164 is UNIQUE: someone registered this number first. Nothing was saved.
-        await session.rollback()
+        # phone_e164 is UNIQUE: someone registered this number first. Nothing was saved
+        # (device_change rolled back).
         log.warning("register refused: already registered", extra={"phone": masked})
         LOGINS.labels("already_registered").inc()
         raise AlreadyRegistered from None
