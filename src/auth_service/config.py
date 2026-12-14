@@ -4,11 +4,24 @@ Every field maps to an env var with the same name in upper case: `database_url` 
 Pydantic validates the types at startup, so a bad value fails fast instead of mid-request.
 """
 
+import re
 from functools import lru_cache
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field, PositiveFloat, PositiveInt, SecretStr
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic import (
+    Field,
+    PositiveFloat,
+    PositiveInt,
+    SecretStr,
+    StringConstraints,
+    ValidationError,
+    field_validator,
+)
+from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
+
+# A Redis URL: redis:// or rediss:// (TLS) and something after it. An empty value is refused here,
+# with a message naming the variable, instead of failing later inside redis-py.
+RedisUrl = Annotated[str, StringConstraints(pattern=r"^rediss?://.+")]
 
 # ---- SMS providers: one settings block per provider, each with its own env var prefix ----
 #
@@ -63,10 +76,10 @@ class Settings(BaseSettings):
     # As an env var it is JSON: TRUSTED_PROXIES='["10.42.0.0/16"]'
     trusted_proxies: list[str] = ["10.42.0.0/16"]
 
-    # redis://redis:6379/1 in the cluster (db 1 is auth's; chat uses db 0). Holds the per-phone /
-    # per-IP rate-limit counters. Unset or unreachable -> /auth/otp/request answers 503
+    # REQUIRED. redis://redis:6379/1 in the cluster (db 1 is auth's; chat uses db 0). Holds the
+    # per-phone / per-IP rate-limit counters. Unreachable -> /auth/otp/request answers 503
     # (fail closed: no codes without limits).
-    redis_url: str | None = None
+    redis_url: RedisUrl
 
     # Secret key mixed into every OTP hash (Secret "auth-otp"). SecretStr hides it from repr/logs.
     # Unset -> /auth/otp/request answers 503.
@@ -104,18 +117,37 @@ class Settings(BaseSettings):
     refresh_replaced_retention_days: PositiveInt = 7
 
     # ---- revoked devices, published for chat-service (services/revocation.py) ----
-    # redis://redis:6379/2 in the cluster: the Redis db shared by the services (auth's own keys stay
-    # in REDIS_URL's db 1). auth only writes there. Unset -> nothing is published (logged at start).
-    shared_redis_url: str | None = None
+    # REQUIRED. redis://redis:6379/2 in the cluster: the Redis db shared by the services (auth's own
+    # keys stay in REDIS_URL's db 1): revoked devices, device lists, sign-out pushes.
+    shared_redis_url: RedisUrl
     # A revoked device's key lives this long after the revocation: longer than any access token of
     # it can (15 min + 30 s verify leeway + margin), so chat-service never accepts one by mistake.
     revoked_key_ttl_seconds: PositiveInt = 1020
     revoked_sync_interval_seconds: PositiveInt = 60  # how often every pod rewrites recent keys
 
+    # ---- device lists for chat-service (services/device_lists.py, api/internal.py) ----
+    # The write step after a device change waits at most this long for Redis (then the loop takes
+    # over); the reply waits for it, holding a database connection.
+    device_list_write_timeout_seconds: PositiveFloat = 0.2
+    # REQUIRED, at least one. Passwords chat-service sends in X-Internal-Token to
+    # GET /internal/users/{id}/devices (JSON list; Secret in the cluster). A list so a password
+    # can be rotated: add the new one, switch chat-service, remove the old one.
+    internal_api_tokens: list[SecretStr] = Field(min_length=1)
+    # Device-list loads per second per pod through that endpoint; beyond: 429. Kept in memory on
+    # purpose: it matters most when Redis is down and every list must come from Postgres.
+    internal_device_load_max_per_second: PositiveInt = 50
+
     # Which SMS provider sends the codes. Each one has its own settings block (above).
     sms_provider: Literal["fake", "globalsms"] = "fake"
     fake_sms: FakeSmsSettings = Field(default_factory=FakeSmsSettings)
     globalsms: GlobalSmsSettings = Field(default_factory=GlobalSmsSettings)
+
+    @field_validator("internal_api_tokens")
+    @classmethod
+    def _no_empty_internal_tokens(cls, tokens: list[SecretStr]) -> list[SecretStr]:
+        if any(not t.get_secret_value() for t in tokens):
+            raise ValueError("INTERNAL_API_TOKENS entries must not be empty")
+        return tokens
 
     @property
     def sms_daily_cap(self) -> int:
@@ -128,7 +160,36 @@ class Settings(BaseSettings):
                 return self.globalsms.daily_cap
 
 
+class MissingSettings(RuntimeError):
+    """Raised at startup when a required setting is missing or invalid: auth refuses to start."""
+
+
 @lru_cache
 def get_settings() -> Settings:
-    """One Settings object per process (read once, reused everywhere)."""
-    return Settings()
+    """One Settings object per process (read once, reused everywhere). Missing or invalid
+    settings stop the process with a short message naming the env vars, and never their values
+    (Pydantic's own message would print them, e.g. a token list)."""
+    try:
+        return Settings()
+    except ValidationError as e:
+        problems = sorted(
+            {f"{'.'.join(str(p) for p in err['loc']).upper()} ({err['msg']})" for err in e.errors()}
+        )
+        raise MissingSettings("Missing or invalid settings: " + "; ".join(problems)) from None
+    except SettingsError as e:
+        # A list setting that isn't valid JSON (e.g. INTERNAL_API_TOKENS). The message names the
+        # field; the cause holds the raw value, so it is dropped (`from None`).
+        found = re.search(r'field "(\w+)"', str(e))
+        name = found.group(1).upper() if found else "a list setting"
+        raise MissingSettings(
+            f"Missing or invalid settings: {name} (not a valid JSON list)"
+        ) from None
+
+
+class MigrationSettings(BaseSettings):
+    """Only what `alembic` needs (alembic/env.py): the `migrate` init container must run without
+    the app's other settings (Redis, internal tokens)."""
+
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+
+    database_url: str | None = None

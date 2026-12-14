@@ -186,3 +186,31 @@ async def test_endpoint_turns_tracing_on(monkeypatch: pytest.MonkeyPatch) -> Non
     assert provider is not None
     assert provider.resource.attributes["service.name"] == "auth-service"
     await tracing.shutdown(provider)  # nothing was exported, so this returns at once
+
+
+async def test_the_internal_token_is_never_traced_logged_or_counted(
+    traced: FastAPI,
+    exporter: InMemorySpanExporter,
+    lines: Lines,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token = "internal-token-never-shown-0123456789"  # noqa: S105 (a test value)
+    monkeypatch.setenv("INTERNAL_API_TOKENS", json.dumps([token]))
+    get_settings.cache_clear()
+    path = "/internal/users/0193a2b4-0000-7000-8000-000000000001/devices"
+    async with http(traced) as c:
+        assert (await c.get(path, headers={"X-Internal-Token": token})).status_code == 200
+        assert (await c.get(path, headers={"X-Internal-Token": token + "x"})).status_code == 401
+        metrics = (await c.get("/metrics")).text
+
+    spans = exporter.get_finished_spans()
+    assert len([s for s in spans if s.name == "GET /internal/users/{user_id}/devices"]) == 2
+    dumped = "\n".join(
+        f"{s.name} {json.dumps(dict(s.attributes or {}), default=str)}"
+        + "".join(f" {e.name} {dict(e.attributes or {})}" for e in s.events)
+        for s in spans
+    )
+    logged = "\n".join(json.dumps(line) for line in lines.lines)
+    for text in (dumped, logged, metrics):
+        assert token not in text
+    assert 'route="/internal/users/{user_id}/devices"' in metrics  # the template, never the id

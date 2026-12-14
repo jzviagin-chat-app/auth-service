@@ -8,10 +8,12 @@ import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
+import pytest
 from fastapi import FastAPI
 from prometheus_client import REGISTRY
 
 from auth_service.core.metrics import route_template
+from auth_service.services.device_lists import device_change
 from auth_service.services.revocation import revoke_device
 from tests.conftest import needs_db, needs_redis
 from tests.test_otp_verify import PHONE, add_code, http, ids, register, verify
@@ -116,11 +118,19 @@ async def test_refresh_reuse_is_counted(app: FastAPI) -> None:
 
 async def test_a_rolled_back_revocation_is_not_counted(app: FastAPI) -> None:
     body = await logged_in(app)
-    _, device_id = ids(app, body)
+    user_id, device_id = ids(app, body)
     before = value("auth_devices_revoked_total", reason="test")
+    uid = uuid.UUID(user_id)
     async with app.state.db.session() as session:
-        assert await revoke_device(
-            session, app.state.revoked, uuid.UUID(device_id), datetime.now(UTC), "test"
-        )
-        await session.rollback()
+        with pytest.raises(RuntimeError, match="undo"):
+            async with device_change(session, app.state.device_list_cache_writer, uid):
+                assert await revoke_device(
+                    session,
+                    app.state.revoked,
+                    user_id=uid,
+                    device_id=uuid.UUID(device_id),
+                    now=datetime.now(UTC),
+                    reason="test",
+                )
+                raise RuntimeError("undo")  # device_change rolls back
     assert value("auth_devices_revoked_total", reason="test") == before

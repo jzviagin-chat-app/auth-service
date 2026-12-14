@@ -23,6 +23,7 @@ from auth_service.api.errors import ApiError
 from auth_service.config import get_settings
 from auth_service.db import repos
 from auth_service.db.engine import Database
+from auth_service.services.device_lists import DeviceListCacheWriter
 from auth_service.services.keys import SigningKeys
 from auth_service.services.otp import OtpPolicy
 from auth_service.services.refresh import RefreshPolicy
@@ -54,11 +55,11 @@ class OtpContext:
 
 
 def get_otp_context(request: Request) -> OtpContext:
-    """503 when Redis or the pepper isn't configured: never send codes we can't limit or check."""
-    redis: Redis | None = getattr(request.app.state, "redis", None)
+    """503 when no SMS provider or no pepper is configured: never send codes we can't check."""
+    redis: Redis = request.app.state.redis  # REDIS_URL is required; unreachable is handled later
     sms: SmsSender | None = getattr(request.app.state, "sms", None)
     settings = get_settings()
-    if redis is None or sms is None or settings.otp_pepper is None:
+    if sms is None or settings.otp_pepper is None:
         raise ApiError(503, "sms_unavailable", "Can't send codes right now; try again later")
     return OtpContext(
         redis=redis,
@@ -82,10 +83,11 @@ class SessionContext:
     tokens: TokenIssuer
     refresh: RefreshPolicy
     revoked: RevokedDevices
+    device_list_cache_writer: DeviceListCacheWriter
 
 
 def get_revoked(request: Request) -> RevokedDevices:
-    """Publishes revoked devices for chat-service (does nothing without SHARED_REDIS_URL)."""
+    """Publishes revoked devices for chat-service (SHARED_REDIS_URL)."""
     revoked: RevokedDevices = request.app.state.revoked
     return revoked
 
@@ -93,7 +95,18 @@ def get_revoked(request: Request) -> RevokedDevices:
 RevokedDep = Annotated[RevokedDevices, Depends(get_revoked)]
 
 
-def get_session_context(request: Request, revoked: RevokedDep) -> SessionContext:
+def get_device_list_cache_writer(request: Request) -> DeviceListCacheWriter:
+    """Writes the device-list cache for chat-service (services/device_lists.py)."""
+    device_list_cache_writer: DeviceListCacheWriter = request.app.state.device_list_cache_writer
+    return device_list_cache_writer
+
+
+DeviceListCacheWriterDep = Annotated[DeviceListCacheWriter, Depends(get_device_list_cache_writer)]
+
+
+def get_session_context(
+    request: Request, revoked: RevokedDep, device_list_cache_writer: DeviceListCacheWriterDep
+) -> SessionContext:
     """503 before anything is read or changed when there is no signing key (JWT_PRIVATE_KEY)."""
     keys: SigningKeys | None = getattr(request.app.state, "keys", None)
     if keys is None:
@@ -103,6 +116,7 @@ def get_session_context(request: Request, revoked: RevokedDep) -> SessionContext
         tokens=TokenIssuer(keys, settings.jwt_issuer, settings.access_token_ttl_seconds),
         refresh=RefreshPolicy.from_settings(settings),
         revoked=revoked,
+        device_list_cache_writer=device_list_cache_writer,
     )
 
 
@@ -116,8 +130,9 @@ class LoginContext:
     tokens: TokenIssuer
     refresh: RefreshPolicy
     revoked: RevokedDevices
+    device_list_cache_writer: DeviceListCacheWriter
     pepper: bytes
-    redis: Redis | None  # only to tell the app when it may resend; login works without it
+    redis: Redis  # only to tell the app when it may resend; login works with Redis down
 
 
 def get_login_context(request: Request, ctx: SessionContextDep) -> LoginContext:
@@ -129,8 +144,9 @@ def get_login_context(request: Request, ctx: SessionContextDep) -> LoginContext:
         tokens=ctx.tokens,
         refresh=ctx.refresh,
         revoked=ctx.revoked,
+        device_list_cache_writer=ctx.device_list_cache_writer,
         pepper=settings.otp_pepper.get_secret_value().encode(),
-        redis=getattr(request.app.state, "redis", None),
+        redis=request.app.state.redis,
     )
 
 

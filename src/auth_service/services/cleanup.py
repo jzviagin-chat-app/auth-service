@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from auth_service.config import Settings
+from auth_service.core.background import sleep_unless_stopped
 from auth_service.core.metrics import JOB_RUNS
 from auth_service.core.tracing import tracer
 from auth_service.db import repos
@@ -64,9 +65,10 @@ async def delete_old_refresh_tokens(db: Database, retention: timedelta) -> int:
     return deleted
 
 
-async def cleanup_loop(db: Database, retention: Retention) -> None:
-    """Runs for the life of the process (started in main.lifespan), like a setInterval in Node."""
-    while True:
+async def cleanup_loop(db: Database, retention: Retention, stop: asyncio.Event) -> None:
+    """Runs for the life of the process (started in main.lifespan), like a setInterval in Node.
+    Returns once `stop` is set, after the round in progress (core/background.py)."""
+    while not stop.is_set():
         try:
             with tracer.start_as_current_span("cleanup"):  # one trace per round, not per query
                 await _cleanup(db, retention)
@@ -75,7 +77,7 @@ async def cleanup_loop(db: Database, retention: Retention) -> None:
             # Keep the loop alive (e.g. Postgres restarting); try again next round.
             log.exception("cleanup failed")
             JOB_RUNS.labels("cleanup", "error").inc()
-        await asyncio.sleep(retention.interval_seconds)
+        await sleep_unless_stopped(stop, retention.interval_seconds)
 
 
 async def _cleanup(db: Database, retention: Retention) -> None:

@@ -1,0 +1,90 @@
+"""Endpoints for the other services, inside the cluster only (like /metrics: not under /auth, and
+the ingress sends only /auth/* here). Hidden from the API docs.
+
+GET /internal/users/{user_id}/devices   (header X-Internal-Token)
+    -> 200 {"device_ids": [...]}: the user's active devices, oldest first; [] for an unknown user
+
+chat-service calls it when `devices:<user_id>` is missing from the shared Redis
+(services/device_lists.py). It reads the list under the user's lock, writes the key (the same
+write step as after a device change) and returns the list, also when the Redis write fails.
+
+Protection, in this order:
+  X-Internal-Token  one of INTERNAL_API_TOKENS (compared in constant time; the setting is required,
+                    so the endpoint is never open); missing or wrong -> 401. The header is never
+                    logged, traced or counted.
+  50 loads / s      per pod, in memory (INTERNAL_DEVICE_LOAD_MAX_PER_SECOND); beyond -> 429 with
+                    Retry-After: 1. In memory on purpose: it matters most when Redis is down and
+                    every list must come from Postgres.
+"""
+
+import hmac
+import time
+import uuid
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, Header, Request
+from pydantic import BaseModel
+
+from auth_service.api.deps import DbSession, DeviceListCacheWriterDep
+from auth_service.api.errors import ApiError
+from auth_service.config import get_settings
+
+router = APIRouter(prefix="/internal", tags=["internal"], include_in_schema=False)
+
+
+class PerSecondLimit:
+    """At most `max_per_second` calls in each whole second (a fixed window: simple, and a burst of
+    twice the limit across a second boundary is fine here). One per process, in app.state."""
+
+    def __init__(self, max_per_second: int) -> None:
+        self.max_per_second = max_per_second
+        self._second = 0
+        self._count = 0
+
+    def allow(self) -> bool:
+        second = int(time.monotonic())
+        if second != self._second:
+            self._second, self._count = second, 0
+        if self._count >= self.max_per_second:
+            return False
+        self._count += 1
+        return True
+
+
+async def check_internal_caller(
+    request: Request, x_internal_token: Annotated[str | None, Header()] = None
+) -> None:
+    """Authentication first, then the load limit (a stranger can't use up the limit).
+    `async def` on purpose: FastAPI runs a plain `def` dependency on a worker thread, where two
+    requests could race on the limit's counter; on the event loop they take turns."""
+    tokens = get_settings().internal_api_tokens  # never empty (config.py)
+    given = (x_internal_token or "").encode()
+    matched = False
+    for token in tokens:  # every entry is compared, so timing doesn't tell which one matched
+        matched |= hmac.compare_digest(given, token.get_secret_value().encode())
+    if not x_internal_token or not matched:
+        raise ApiError(401, "unauthorized", "Missing or wrong internal token")
+    limit: PerSecondLimit = request.app.state.internal_limit
+    if not limit.allow():
+        raise ApiError(
+            429,
+            "rate_limited",
+            "Too many device-list loads; try again shortly",
+            headers={"Retry-After": "1"},
+            extra={"retry_after_seconds": 1},
+        )
+
+
+InternalCaller = Depends(check_internal_caller)
+
+
+class DeviceIdsOut(BaseModel):
+    device_ids: list[uuid.UUID]
+
+
+@router.get("/users/{user_id}/devices", dependencies=[InternalCaller])
+async def user_devices(
+    user_id: uuid.UUID, db: DbSession, writer: DeviceListCacheWriterDep
+) -> DeviceIdsOut:
+    device_ids, _ = await writer.write(db, user_id, "endpoint")
+    return DeviceIdsOut(device_ids=device_ids)

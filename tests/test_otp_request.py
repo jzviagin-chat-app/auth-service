@@ -71,6 +71,7 @@ async def app(migrated: None, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[
         "ENVIRONMENT": "prod",
         "DATABASE_URL": TEST_DATABASE_URL or "",
         "REDIS_URL": TEST_REDIS_URL or "",
+        "SHARED_REDIS_URL": TEST_REDIS_URL or "",
         "OTP_PEPPER": PEPPER,
     }.items():
         monkeypatch.setenv(name, value)

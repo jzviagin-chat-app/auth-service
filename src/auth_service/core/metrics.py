@@ -59,8 +59,21 @@ DEVICES_REVOKED = Counter(
 )
 JOB_RUNS = Counter(
     "auth_job_runs_total",
-    "Rounds of the background loops (cleanup, revoked_resync) by result (ok, error)",
+    "Rounds of the background loops (cleanup, revoked_resync, device_list_resync) by result "
+    "(ok, error)",
     ["job", "result"],
+)
+DEVICE_LIST_WRITES = Counter(
+    "auth_device_list_writes_total",
+    "Device lists written to the shared Redis (devices:<user_id>), by trigger (change, loop, "
+    "endpoint) and result (ok, error)",
+    ["trigger", "result"],
+)
+SIGNOUT_PUSHES = Counter(
+    "auth_signout_push_total",
+    "'close device' messages for chat-service's gateway, by result (published, no_receiver, "
+    "not_connected, error)",
+    ["result"],
 )
 
 

@@ -21,6 +21,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from auth_service.db import repos
+from auth_service.services.device_lists import DeviceListCacheWriter, device_change
 from auth_service.services.revocation import RevokedDevices, revoke_device
 
 log = logging.getLogger(__name__)
@@ -54,7 +55,8 @@ class UnsupportedPlatform(Exception):
 
 
 class LoginConflict(Exception):
-    """Another login for the same user won the race twice in a row; the app should retry."""
+    """The new primary broke the one-active-primary index: the old one wasn't really signed out.
+    A last guard: under device_change's lock it can't happen unless some code bypasses the lock."""
 
 
 class ActionNotAllowed(Exception):
@@ -85,8 +87,8 @@ def check_sms_platform(device: DeviceInfo) -> None:
 async def add_primary(
     session: AsyncSession, user_id: uuid.UUID, device: DeviceInfo, now: datetime
 ) -> uuid.UUID:
-    """Insert a primary device row; returns its id. Caller commits."""
-    new = await repos.insert_device(
+    """Insert a primary device row; returns its id. Inside device_change(...)."""
+    new = await repos.add_device(
         session,
         user_id=user_id,
         platform=device.platform,
@@ -106,36 +108,54 @@ async def replace_primary(
 ) -> uuid.UUID:
     """Revoke the user's active primary device and create the new one; returns the new id.
 
-    The unique index allows one active primary per user. If a parallel login for the same user
-    commits its primary before our INSERT, the INSERT fails: undo just the INSERT (a savepoint, like
-    a transaction inside the transaction), revoke the winner and try once more. Twice in a row ->
-    LoginConflict. Revocations stay outside the savepoint, so none of them is ever undone on its
-    own (services/revocation.py relies on that). Caller commits.
+    Must run inside device_change(session, ..., user_id): the user's lock is held, so the primary
+    read here is the current one (a parallel login of the same user waits for our commit), and both
+    changes are committed or rolled back together.
+
+    The unique index (one active primary per user) is the database's own last guard. If the INSERT
+    breaks it, the old primary wasn't really signed out: a bug in code that changed devices without
+    the lock -> LoginConflict (409). Any other constraint error is a different bug and goes up as
+    it is (device_change rolls back, the app answers 500).
     """
-    for _ in range(2):
+    try:
         old_id = await repos.active_primary_id(session, user_id)
         if old_id is not None:
-            await revoke_device(session, revoked, old_id, now, "replaced_by_new_login")
-        try:
-            async with session.begin_nested():
-                return await add_primary(session, user_id, device, now)
-        except IntegrityError:
-            log.warning("primary device race, retrying", extra={"user_id": str(user_id)})
-    raise LoginConflict
+            await revoke_device(
+                session,
+                revoked,
+                user_id=user_id,
+                device_id=old_id,
+                now=now,
+                reason="replaced_by_new_login",
+            )
+        return await add_primary(session, user_id, device, now)
+    except IntegrityError as e:
+        if not repos.violates(e, repos.ONE_ACTIVE_PRIMARY):
+            raise  # any other constraint: a real bug -> device_change rolls back -> 500
+        log.error(
+            "second active primary: a change bypassed the user's lock",
+            extra={"user_id": str(user_id)},
+        )
+        raise LoginConflict from e
 
 
 async def log_out(
     session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
     device_id: uuid.UUID,
     revoked: RevokedDevices,
+    device_list_cache_writer: DeviceListCacheWriter,
     now: datetime,
     reason: str = "logout",
 ) -> None:
-    """Sign the device out. Already signed out: nothing to do (logout always succeeds)."""
-    if await revoke_device(session, revoked, device_id, now, reason):
-        await session.commit()
-    else:
-        await session.rollback()
+    """Sign the user's device out. The caller knows the owner (the verified access token, or the
+    ownership check in remove_device), so nothing is looked up first. Already signed out, or
+    deleted by the cleanup job long after: nothing changes (logout always succeeds)."""
+    async with device_change(session, device_list_cache_writer, user_id):
+        await revoke_device(
+            session, revoked, user_id=user_id, device_id=device_id, now=now, reason=reason
+        )
 
 
 async def list_devices(
@@ -166,6 +186,7 @@ async def remove_device(
     caller_role: str,
     device_id: uuid.UUID,
     revoked: RevokedDevices,
+    device_list_cache_writer: DeviceListCacheWriter,
     now: datetime,
 ) -> None:
     """The primary signs out one of the user's linked devices. Already signed out: success."""
@@ -178,4 +199,12 @@ async def remove_device(
         return
     if target.role != "linked":
         raise ActionNotAllowed  # can't happen: the caller is the only active primary
-    await log_out(session, device_id, revoked, now, reason="removed_by_primary")
+    await log_out(
+        session,
+        user_id=user_id,
+        device_id=device_id,
+        revoked=revoked,
+        device_list_cache_writer=device_list_cache_writer,
+        now=now,
+        reason="removed_by_primary",
+    )

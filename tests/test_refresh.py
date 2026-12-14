@@ -14,7 +14,7 @@ from auth_service.core.hashing import hash_secret
 from auth_service.core.logging import JsonFormatter
 from auth_service.db.models import Device, RefreshToken, User
 from auth_service.services.cleanup import delete_old_refresh_tokens
-from tests.conftest import needs_db
+from tests.conftest import needs_db, outside_the_app
 from tests.test_otp_verify import CODE, add_code, add_user, check_token, http, ids, rows, verify
 
 pytestmark = needs_db
@@ -79,9 +79,9 @@ async def test_rotation(app: FastAPI) -> None:
 
 async def test_refresh_updates_last_seen(app: FastAPI) -> None:
     body = await logged_in(app)
-    async with app.state.db.session() as s:
-        await s.execute(update(Device).values(last_seen_at=datetime.now(UTC) - timedelta(days=1)))
-        await s.commit()
+    await outside_the_app(
+        "UPDATE devices SET last_seen_at = $1", datetime.now(UTC) - timedelta(days=1)
+    )
     await ok(app, body["refresh_token"])
     [device] = await rows(app, Device)
     assert device.last_seen_at is not None

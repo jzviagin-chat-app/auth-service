@@ -18,7 +18,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
-from auth_service.config import get_settings
+from auth_service.config import MigrationSettings
 from auth_service.db.engine import to_async_url
 from auth_service.db.models import Base
 
@@ -36,7 +36,7 @@ CONNECT_ATTEMPTS = 30  # x 2 s: new pods are blocked by the NetworkPolicy for a 
 
 
 def database_url() -> str:
-    url = get_settings().database_url
+    url = MigrationSettings().database_url
     if not url:
         raise RuntimeError("DATABASE_URL is not set")
     return to_async_url(url)

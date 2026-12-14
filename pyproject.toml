@@ -7,6 +7,7 @@ requires-python = ">=3.14,<3.15"
 dependencies = [
     "alembic>=1.20.0",
     "asyncpg>=0.32.0",
+    "circuitbreaker>=2.2.0",
     "fastapi>=0.143.0",
     "httpx>=0.28.1",
     "opentelemetry-exporter-otlp-proto-grpc>=1.45.2",
@@ -64,6 +65,10 @@ python_version = "3.14"
 plugins = ["pydantic.mypy"]
 mypy_path = "src"
 packages = ["auth_service"]
+
+[[tool.mypy.overrides]]         # circuitbreaker ships no type information (no py.typed)
+module = ["circuitbreaker"]
+ignore_missing_imports = true
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"           # `async def test_...` just works

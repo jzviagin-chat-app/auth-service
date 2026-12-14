@@ -7,6 +7,7 @@ POST /auth/otp/request too (that one also needs Redis).
 import asyncio
 import logging
 import re
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -15,12 +16,14 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 
 from auth_service.core.logging import JsonFormatter
 from auth_service.db import repos
 from auth_service.db.models import Device, OtpChallenge, User
 from auth_service.services import devices
 from auth_service.services.cleanup import delete_old_devices
+from auth_service.services.device_lists import device_change
 from auth_service.services.otp import hash_code, phone_ref
 from auth_service.services.tokens import verify_access_token
 from tests.conftest import PEPPER, needs_db, needs_redis
@@ -231,54 +234,38 @@ async def test_web_cannot_register(app: FastAPI) -> None:
 
 
 async def test_parallel_logins_leave_one_primary(app: FastAPI) -> None:
-    # Two logins of the same user racing. (verify already serializes logins of one phone on its
-    # newest code row; this is the database's own guarantee underneath.)
+    # Two logins of the same user racing, the way login.py runs them (inside device_change).
+    # (verify already serializes logins of one phone on its newest code row; this is the user's
+    # lock underneath.) The second waits for the first one's commit, then replaces its phone.
     user = await add_user(app)
     phone = devices.DeviceInfo("ios", None)
+    order: list[uuid.UUID] = []  # in lock order: appended while holding the lock
 
     async def one_login() -> None:
-        async with app.state.db.session() as s:
-            await devices.replace_primary(s, user.id, phone, app.state.revoked, datetime.now(UTC))
-            await asyncio.sleep(0.05)  # hold the transaction open, so the two overlap
-            await s.commit()
+        async with (
+            app.state.db.session() as s,
+            device_change(s, app.state.device_list_cache_writer, user.id),
+        ):
+            new_id = await devices.replace_primary(
+                s, user.id, phone, app.state.revoked, datetime.now(UTC)
+            )
+            order.append(new_id)
+            await asyncio.sleep(0.05)  # hold the lock, so the two overlap
 
-    # The second INSERT waits for the first transaction, fails on the index, and the retry
-    # revokes the winner: both logins succeed, the later one is the primary.
-    await asyncio.gather(one_login(), one_login())
-    assert len(await active_primaries(app)) == 1
+    await asyncio.gather(one_login(), one_login())  # both succeed (no LoginConflict)
+    assert len(order) == 2
+    assert [d.id for d in await active_primaries(app)] == [order[1]]  # the later one wins
     assert len(await rows(app, Device)) == 2
 
 
-async def test_race_lost_once_is_retried(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
-    user = await add_user(app)
-    await add_code(app, "111111")
-    _, first = await verify(app, "111111")  # an active primary exists
-    real_lookup = repos.active_primary_id
-    calls = 0
-
-    async def found_too_late(*args: Any) -> Any:
-        # The first try "misses" the existing primary, as if a parallel login had just
-        # committed it: the INSERT hits the unique index.
-        nonlocal calls
-        calls += 1
-        return None if calls == 1 else await real_lookup(*args)
-
-    monkeypatch.setattr(repos, "active_primary_id", found_too_late)
-    await add_code(app)
-    status, body = await verify(app)
-    assert status == 200 and calls == 2
-    assert ids(app, body)[0] == str(user.id)
-    assert [str(d.id) for d in await active_primaries(app)] == [ids(app, body)[1]]
-    # The replaced phone (revoked on the retry, outside the failed savepoint) is published.
-    await app.state.revoked.drain()
-    old_key = f"revoked:device:{ids(app, first)[1]}"
-    assert await app.state.revoked.redis.exists(old_key)
-
-
-async def test_race_lost_twice_answers_409(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_second_active_primary_answers_409(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The last guard: if the old primary isn't really signed out (here: it isn't found, as if
+    # some code had changed devices without the lock), the INSERT breaks the one-primary index.
     await add_user(app)
     await add_code(app, "111111")
-    await verify(app, "111111")
+    _, first = await verify(app, "111111")
 
     async def never_found(*args: Any) -> None:
         return None
@@ -288,20 +275,75 @@ async def test_race_lost_twice_answers_409(app: FastAPI, monkeypatch: pytest.Mon
     status, body = await verify(app)
     assert (status, body["error"]) == (409, "login_conflict")
     challenges = sorted(await rows(app, OtpChallenge), key=lambda c: c.created_at)
-    assert challenges[-1].consumed_at is None  # rolled back: the app can retry with the same code
+    assert challenges[-1].consumed_at is None  # rolled back: the code isn't used up
+    assert [str(d.id) for d in await active_primaries(app)] == [ids(app, first)[1]]
+
+
+async def test_another_integrity_error_is_not_a_login_conflict(
+    app: FastAPI, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Any other constraint is a real bug: re-raised as it is (the app answers 500), not 409.
+    user = await add_user(app)
+
+    async def bad_device(session: Any, user_id: Any, device: Any, now: Any) -> Any:
+        return await repos.add_device(
+            session, user_id=user_id, platform="ios", name=None, role="admin", now=now
+        )
+
+    monkeypatch.setattr(devices, "add_primary", bad_device)
+    async with app.state.db.session() as s:
+        with pytest.raises(IntegrityError) as raised:
+            async with device_change(s, app.state.device_list_cache_writer, user.id):
+                await devices.replace_primary(
+                    s,
+                    user.id,
+                    devices.DeviceInfo("ios", None),
+                    app.state.revoked,
+                    datetime.now(UTC),
+                )
+    assert not repos.violates(raised.value, repos.ONE_ACTIVE_PRIMARY)
+    assert await rows(app, Device) == []
+
+
+async def test_violates_reads_the_constraint_postgres_reports(app: FastAPI) -> None:
+    # How the name gets through: SQLAlchemy's IntegrityError -> .orig (its adapter) -> __cause__
+    # (asyncpg's UniqueViolationError / CheckViolationError) -> .constraint_name.
+    user = await add_user(app)
+    now = datetime.now(UTC)
+    writer = app.state.device_list_cache_writer
+
+    async def add(role: str) -> None:
+        await repos.add_device(s, user_id=user.id, platform="ios", name=None, role=role, now=now)
+
+    async with app.state.db.session() as s:
+        with pytest.raises(IntegrityError) as second_primary:
+            async with device_change(s, writer, user.id):
+                await add("primary")
+                await add("primary")
+        with pytest.raises(IntegrityError) as bad_role:
+            async with device_change(s, writer, user.id):
+                await add("x")
+    assert repos.violates(second_primary.value, repos.ONE_ACTIVE_PRIMARY)
+    assert second_primary.value.orig.__cause__.constraint_name == repos.ONE_ACTIVE_PRIMARY  # type: ignore[union-attr]
+    assert not repos.violates(bad_role.value, repos.ONE_ACTIVE_PRIMARY)
+    assert repos.violates(bad_role.value, "ck_devices_role_valid")
 
 
 async def test_cleanup_deletes_long_revoked_devices(app: FastAPI) -> None:
     user = await add_user(app)
     now = datetime.now(UTC)
-    async with app.state.db.session() as s:
+    async with (
+        app.state.db.session() as s,
+        device_change(s, app.state.device_list_cache_writer, user.id),
+    ):
         for name, revoked in (
             ("old", now - timedelta(days=31)),
             ("recent", now - timedelta(days=1)),
             ("active", None),
         ):
             s.add(Device(user_id=user.id, platform="ios", name=name, revoked_at=revoked))
-        await s.commit()
+    # The cleanup runs outside device_change: its delete of rows signed out before a time is the
+    # one write the check on device writes allows anywhere (db/device_writes.py).
     assert await delete_old_devices(app.state.db, timedelta(days=30)) == 1
     assert sorted(d.name or "" for d in await rows(app, Device)) == ["active", "recent"]
 
@@ -362,21 +404,19 @@ async def test_code_errors_tell_when_a_new_code_can_be_sent(app: FastAPI) -> Non
 
 
 async def test_code_errors_without_redis_still_answer(app: FastAPI) -> None:
-    """Redis missing or unreachable: no resend_after_seconds, and verify works as usual."""
+    """Redis unreachable: no resend_after_seconds, and verify works as usual."""
     working = app.state.redis
+    down = Redis.from_url("redis://localhost:1/0", socket_connect_timeout=0.2)
     try:
         await add_code(app)
-        for redis in (None, Redis.from_url("redis://localhost:1/0", socket_connect_timeout=0.2)):
-            app.state.redis = redis
-            status, body = await verify(app, "000000")
-            assert (status, body["error"]) == (400, "invalid_code")
-            assert "resend_after_seconds" not in body
-            if redis is not None:
-                await redis.aclose()
-        app.state.redis = None
+        app.state.redis = down
+        status, body = await verify(app, "000000")
+        assert (status, body["error"]) == (400, "invalid_code")
+        assert "resend_after_seconds" not in body
         assert (await verify(app))[0] == 200
     finally:
         app.state.redis = working
+        await down.aclose()
 
 
 async def test_expired_code(app: FastAPI) -> None:

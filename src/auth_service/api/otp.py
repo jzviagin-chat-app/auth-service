@@ -109,7 +109,7 @@ class RegistrationRequiredOut(BaseModel):
             "errors add `resend_after_seconds` (0: now) when it can be read"
         },
         403: {"description": "account_blocked"},
-        409: {"description": "login_conflict (a parallel login; retry)"},
+        409: {"description": "login_conflict (a last guard; shouldn't happen)"},
         503: {"description": "tokens_unavailable"},
     },
 )
@@ -128,6 +128,7 @@ async def verify_otp(
             tokens=ctx.tokens,
             refresh=ctx.refresh,
             revoked=ctx.revoked,
+            device_list_cache_writer=ctx.device_list_cache_writer,
             now=datetime.now(UTC),
         )
     except otp.InvalidPhone as e:

@@ -1,11 +1,13 @@
 """Signing a device out: the one place that does it (decided 2026-11-02, ARCHITECTURE §5.1).
 
-    revoke_device(session, revoked, device_id, now, reason)   then the caller's session.commit()
+    async with device_change(session, device_list_cache_writer, user_id):   # services/device_lists
+        await revoke_device(session, revoked, user_id=..., device_id=..., now=..., reason=...)
 
 A device is signed out (`devices.revoked_at`) on logout, when the primary removes a linked
 device, when a new SMS login replaces the primary, and on refresh-token reuse. All of them call
 revoke_device(); it never commits, because the revocation may be part of a larger transaction
-(a login also creates the new device and its refresh token, all committed together).
+(a login also creates the new device and its refresh token, all committed together by
+device_change, which also rewrites the user's device list for chat-service).
 
 Postgres is the truth: auth refuses a signed-out device's access token at once
 (api/deps.CurrentDevice). chat-service can't read our database, so after the commit we also
@@ -29,6 +31,15 @@ How the Redis write follows the commit, with nothing for the caller to do:
 A failed write never fails the request: the resync loop rewrites the keys of every recent
 revocation each minute, which also refills Redis after a restart. Redis down: nothing is
 published (chat-service accepts the risk).
+
+Sign-out push (ARCHITECTURE §5.1, phase 9): right after writing the key (also when that write
+failed), the same background task asks the gateway holding the device's socket to close it
+(services/gateway_channel.py: GET conn:<device_id>, then PUBLISH on that gateway's channel). Not
+connected: nothing to do; the gateway checks the revoked key when the device connects. Its own
+budget (PUSH_BUDGET_SECONDS); a failure is only counted and logged. The resync loop never pushes
+again: a device that missed the push is caught by the revoked key.
+
+The same loop also rewrites the device lists of users marked dirty (services/device_lists.py).
 """
 
 import asyncio
@@ -44,10 +55,13 @@ from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import Session, SessionTransaction
 
-from auth_service.core.metrics import DEVICES_REVOKED, JOB_RUNS
+from auth_service.core.background import sleep_unless_stopped
+from auth_service.core.metrics import DEVICES_REVOKED, JOB_RUNS, SIGNOUT_PUSHES
 from auth_service.core.tracing import tracer
 from auth_service.db import repos
 from auth_service.db.engine import Database
+from auth_service.services.device_lists import DeviceListCacheWriter
+from auth_service.services.gateway_channel import push_close_device
 
 log = logging.getLogger(__name__)
 
@@ -56,6 +70,7 @@ MARKER = "revoked:synced"
 MARKER_TTL_SECONDS = 180
 WRITE_TRIES = 3
 WRITE_BUDGET_SECONDS = 1.0  # all tries together, so a dead Redis can't pile up slow tasks
+PUSH_BUDGET_SECONDS = 1.0  # all sign-out pushes of one publish together, after the write
 PENDING = "revoked_devices"  # our key in session.info: (RevokedDevices, [(id, at, reason)])
 
 
@@ -64,9 +79,9 @@ def device_key(device_id: uuid.UUID) -> str:
 
 
 class RevokedDevices:
-    """Writes revoked devices to the shared Redis. With no Redis configured, does nothing."""
+    """Writes revoked devices to the shared Redis (SHARED_REDIS_URL, required)."""
 
-    def __init__(self, redis: Redis | None, ttl: timedelta) -> None:
+    def __init__(self, redis: Redis, ttl: timedelta) -> None:
         self.redis = redis
         self.ttl = ttl
         # Running publish tasks. asyncio keeps only a weak reference to a task, so without this
@@ -78,7 +93,7 @@ class RevokedDevices:
 
     def publish_in_background(self, devices: list[tuple[uuid.UUID, datetime]]) -> None:
         """Start writing the keys without waiting (called from the after_commit listener)."""
-        if self.redis is None or not devices:
+        if not devices:
             return
         self._start(self.publish(devices))
 
@@ -93,9 +108,12 @@ class RevokedDevices:
             await asyncio.gather(*self._tasks)
 
     async def publish(self, devices: list[tuple[uuid.UUID, datetime]]) -> None:
-        """Write the keys of (device_id, revoked_at) pairs. Never raises."""
-        if self.redis is None:
-            return
+        """Write the keys of (device_id, revoked_at) pairs, then push the sign-outs to the
+        gateways. Never raises."""
+        await self._write_keys(devices)
+        await self._push_sign_outs([device_id for device_id, _ in devices])
+
+    async def _write_keys(self, devices: list[tuple[uuid.UUID, datetime]]) -> None:
         now = datetime.now(UTC)
         pending = [(d, ms) for d, at in devices if (ms := self._expires_in_ms(at, now)) > 0]
         try:
@@ -117,11 +135,28 @@ class RevokedDevices:
             extra={"device_ids": [str(d) for d, _ in pending]},
         )
 
+    async def _push_sign_outs(self, device_ids: list[uuid.UUID]) -> None:
+        """One try per device, all within PUSH_BUDGET_SECONDS. Each device is counted once."""
+        done = 0
+        try:
+            async with asyncio.timeout(PUSH_BUDGET_SECONDS):
+                for device_id in device_ids:
+                    result: str  # a PushResult, or "error"
+                    try:
+                        result = await push_close_device(self.redis, device_id)
+                    except RedisError:
+                        result = "error"
+                        log.warning("sign-out push failed", extra={"device_id": str(device_id)})
+                    SIGNOUT_PUSHES.labels(result).inc()
+                    done += 1
+        except TimeoutError:
+            left = device_ids[done:]
+            log.warning("sign-out push timed out", extra={"device_ids": [str(d) for d in left]})
+            SIGNOUT_PUSHES.labels("error").inc(len(left))
+
     async def resync(self, db: Database) -> int:
         """Rewrite the key of every device revoked within the TTL, then the marker. Returns how
         many keys were written. Raises RedisError (the loop logs it)."""
-        if self.redis is None:
-            return 0
         now = datetime.now(UTC)
         async with db.session() as session:
             revoked = await repos.devices_revoked_since(session, now - self.ttl)
@@ -140,14 +175,16 @@ class RevokedDevices:
 async def revoke_device(
     session: AsyncSession,
     revoked: RevokedDevices,
+    *,
+    user_id: uuid.UUID,
     device_id: uuid.UUID,
     now: datetime,
     reason: str,
 ) -> bool:
-    """Sign the device out in Postgres; False if it already was (or doesn't exist). The caller
-    commits; the Redis write follows the commit by itself. `reason` is for the logs and the
-    auth_devices_revoked_total metric."""
-    if not await repos.revoke_device(session, device_id, now):
+    """Sign the user's device out in Postgres; False if it already was (or doesn't exist, or isn't
+    this user's). Call inside device_change(...), which commits; the revoked-key write follows the
+    commit by itself. `reason` is for the logs and the auth_devices_revoked_total metric."""
+    if not await repos.revoke_device(session, user_id=user_id, device_id=device_id, now=now):
         return False
     log.info("device signed out", extra={"device_id": str(device_id), "reason": reason})
     if PENDING not in session.info:
@@ -162,8 +199,9 @@ async def revoke_device(
 
 @event.listens_for(Session, "after_commit")
 def _publish_after_commit(session: Session) -> None:
-    """Fires on every commit, also when a savepoint is released (tested). Only the real one
-    counts: while a savepoint's commit runs, the session is still in a nested transaction."""
+    """Fires on every commit, also when a savepoint is released (tested; no savepoint in our code
+    today, kept correct in case one comes). Only the real one counts: while a savepoint's commit
+    runs, the session is still in a nested transaction."""
     if session.in_nested_transaction():
         return  # a savepoint was released; the outer transaction can still roll back
     pending = session.info.pop(PENDING, None)
@@ -176,15 +214,24 @@ def _publish_after_commit(session: Session) -> None:
 
 @event.listens_for(Session, "after_soft_rollback")
 def _forget_after_rollback(session: Session, previous_transaction: SessionTransaction) -> None:
-    """The transaction was rolled back: those revocations never happened. A rolled-back savepoint
-    (replace_primary's retry) doesn't count: revocations are never made inside one."""
+    """The transaction was rolled back: those revocations never happened. Only the whole
+    transaction counts: a rolled-back savepoint (none in our code today) keeps them, so a
+    revocation must never be made inside a savepoint."""
     if previous_transaction.parent is None:
         session.info.pop(PENDING, None)
 
 
-async def resync_loop(db: Database, revoked: RevokedDevices, interval_seconds: int) -> None:
-    """Runs for the life of the process (started in main.lifespan); every pod runs it."""
-    while True:
+async def resync_loop(
+    db: Database,
+    revoked: RevokedDevices,
+    device_list_cache_writer: DeviceListCacheWriter,
+    interval_seconds: int,
+    stop: asyncio.Event,
+) -> None:
+    """Runs for the life of the process (started in main.lifespan); every pod runs it. Each
+    round: the revoked keys, then the dirty device lists (each part fails on its own). Returns
+    once `stop` is set, after the round in progress (core/background.py)."""
+    while not stop.is_set():
         try:
             with tracer.start_as_current_span("revoked devices resync"):  # one trace per round
                 await revoked.resync(db)
@@ -193,4 +240,11 @@ async def resync_loop(db: Database, revoked: RevokedDevices, interval_seconds: i
             # Keep the loop alive (Redis or Postgres restarting); try again next round.
             log.exception("revoked devices resync failed")
             JOB_RUNS.labels("revoked_resync", "error").inc()
-        await asyncio.sleep(interval_seconds)
+        try:
+            with tracer.start_as_current_span("device lists resync"):
+                await device_list_cache_writer.rewrite_dirty(db)
+            JOB_RUNS.labels("device_list_resync", "ok").inc()
+        except Exception:
+            log.exception("device lists resync failed")
+            JOB_RUNS.labels("device_list_resync", "error").inc()
+        await sleep_unless_stopped(stop, interval_seconds)

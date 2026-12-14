@@ -66,6 +66,10 @@ class User(Base):
     status: Mapped[str] = mapped_column(String(16), server_default="active")
     created_at: Mapped[datetime] = _now()
 
+    # session.delete(user) fails today: without passive_deletes the ORM first sets the devices'
+    # user_id to NULL (NOT NULL in Postgres). Whoever adds account deletion sets
+    # passive_deletes=True here (Postgres' ON DELETE CASCADE does the rest) or uses delete(User),
+    # inside device_change either way (db/device_writes.py).
     devices: Mapped[list[Device]] = relationship(back_populates="user")
 
 
@@ -160,3 +164,19 @@ class SmsDailyUsage(Base):
 
     day: Mapped[date] = mapped_column(Date, primary_key=True)  # UTC
     sent: Mapped[int] = mapped_column(Integer, server_default="0")
+
+
+class DeviceCacheDirty(Base):
+    """Users whose device list in the shared Redis (`devices:<user_id>`, services/device_lists.py)
+    may be out of date: a device change committed, but the key wasn't rewritten yet.
+
+    Inserted in the same transaction as the change, deleted once the key holds the fresh list. A
+    row left behind (Redis down) is picked up by the per-minute loop, so no list stays stale.
+    """
+
+    __tablename__ = "device_cache_dirty"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at: Mapped[datetime] = _now()

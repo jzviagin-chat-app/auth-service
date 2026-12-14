@@ -26,6 +26,13 @@ kept in `.context/chat-infra/` by the SessionStart hook (`.claude/hooks/load-des
 - Schema changes: edit `db/models.py`, then `uv run alembic revision --autogenerate -m "..." --rev-id 000N`,
   review the generated file. Never edit a migration that is already deployed. Migrations must work with the
   previous app version still running (rolling deploys).
+- One entry point per kind of change: whatever must always go with a change (a lock, a dirty mark, a cache
+  write, a Redis publish) is done by the one function that makes the change, never repeated at each call
+  site. Today: devices change only inside `async with device_change(...)` (services/device_lists.py: lock,
+  dirty mark, commit, Redis write). A runtime hook on every SQL statement (`db/device_writes.py`) refuses
+  any write to the `devices` table (or delete of `users`) outside that block and records, inside it, whether
+  the list changed. A device is signed out only by `services/revocation.revoke_device`. A new kind of
+  change gets its own single entry point, with a test that the side effects can't be skipped.
 - Never log OTP codes, tokens or full phone numbers. Secrets only from env vars (Kubernetes Secrets).
 - Deploys: merging to `main` builds the image and opens a "Deploy auth-service" PR in chat-infra.
   Changes to `k8s/auth.yaml` (env vars, init containers) are chat-infra PRs.

@@ -9,7 +9,13 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Response
 from pydantic import BaseModel, Field
 
-from auth_service.api.deps import DbSession, RevokedDep, SessionContextDep, TokenDevice
+from auth_service.api.deps import (
+    DbSession,
+    DeviceListCacheWriterDep,
+    RevokedDep,
+    SessionContextDep,
+    TokenDevice,
+)
 from auth_service.api.errors import ApiError
 from auth_service.api.schemas import LoggedInOut
 from auth_service.services import devices, refresh
@@ -39,6 +45,7 @@ async def refresh_tokens(body: RefreshIn, db: DbSession, ctx: SessionContextDep)
             tokens=ctx.tokens,
             policy=ctx.refresh,
             revoked=ctx.revoked,
+            device_list_cache_writer=ctx.device_list_cache_writer,
             now=datetime.now(UTC),
         )
     except refresh.InvalidRefreshToken as e:
@@ -55,8 +62,20 @@ async def refresh_tokens(body: RefreshIn, db: DbSession, ctx: SessionContextDep)
     status_code=204,
     responses={401: {"description": "invalid_token"}, 503: {"description": "tokens_unavailable"}},
 )
-async def logout(me: TokenDevice, db: DbSession, revoked: RevokedDep) -> Response:
+async def logout(
+    me: TokenDevice,
+    db: DbSession,
+    revoked: RevokedDep,
+    device_list_cache_writer: DeviceListCacheWriterDep,
+) -> Response:
     """Sign this device out: its refresh tokens stop working at once, its access token at auth
     at once and at chat-service through the revoked list. Calling it again also answers 204."""
-    await devices.log_out(db, me.device_id, revoked, datetime.now(UTC))
+    await devices.log_out(
+        db,
+        user_id=me.user_id,  # from the verified token: no lookup needed
+        device_id=me.device_id,
+        revoked=revoked,
+        device_list_cache_writer=device_list_cache_writer,
+        now=datetime.now(UTC),
+    )
     return Response(status_code=204)
