@@ -323,8 +323,8 @@ Example queries: `sum by (route) (rate(http_requests_total{app="auth"}[5m]))`,
   (`SHARED_REDIS_URL`, db 2), expiring 17 min after the revocation (by then every access token of the
   device has expired). auth only writes these keys, never reads them. A failed write (3 quick tries,
   ~1 s in total) doesn't fail the request: every pod rewrites the keys of all devices revoked in the
-  last 17 min each minute, plus a marker `revoked:synced` (expires after 3 min), so a Redis restart is
-  refilled within a minute and a missing marker tells chat-service the list may be incomplete.
+  last 17 min each minute, so a Redis restart is refilled within a minute (each gateway pod's local
+  revoked list relies on this rewrite; the old marker `revoked:synced` is no longer written).
 - **Sign-out push to the gateway** (`services/gateway_channel.py`, ARCHITECTURE §5.1/§5.3): in the same
   background task, right after the revoked key is written (also when that write failed), auth reads
   `conn:<device_id>` (the gateway holding the device's socket, written by chat-service) and, if it is

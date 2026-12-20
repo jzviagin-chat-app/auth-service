@@ -15,7 +15,7 @@ from auth_service.core.logging import JsonFormatter
 from auth_service.db import repos
 from auth_service.db.models import Device, User
 from auth_service.services.device_lists import device_change
-from auth_service.services.revocation import MARKER, device_key, revoke_device
+from auth_service.services.revocation import device_key, revoke_device
 from auth_service.services.tokens import issue_access_token
 from tests.conftest import needs_db, needs_redis, outside_the_app
 from tests.test_otp_verify import add_code, http, ids, rows, verify
@@ -260,7 +260,6 @@ async def test_redis_failure_still_logs_out_and_resync_publishes(
     monkeypatch.setattr(redis, "pipeline", real_pipeline)
     assert await app.state.revoked.resync(app.state.db) == 1
     assert await is_published(app, device_id)
-    assert await redis.exists(MARKER)
 
 
 async def test_rolled_back_revocation_is_not_published(app: FastAPI) -> None:
@@ -309,12 +308,20 @@ async def test_resync_refills_redis_after_a_restart(app: FastAPI) -> None:
     _, device_id = ids(app, body)
     await call(app, "POST", "/auth/logout", body["access_token"])
     redis = app.state.revoked.redis
-    await redis.flushdb()  # what a Redis restart looks like: everything gone, marker too
-    assert not await redis.exists(MARKER)
+    await redis.flushdb()  # what a Redis restart looks like: everything gone
+    assert not await is_published(app, device_id)
 
     await app.state.revoked.resync(app.state.db)
     assert await is_published(app, device_id)
-    assert 0 < await redis.ttl(MARKER) <= 180
+    # The old marker is gone for good: chat-service no longer reads it (2026-12-18).
+    assert not await redis.exists("revoked:synced")
+
+
+async def test_resync_with_nothing_revoked_writes_nothing(app: FastAPI) -> None:
+    redis = app.state.revoked.redis
+    await redis.flushdb()
+    assert await app.state.revoked.resync(app.state.db) == 0
+    assert await redis.dbsize() == 0
 
 
 async def test_resync_skips_old_revocations(app: FastAPI) -> None:

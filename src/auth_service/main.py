@@ -7,7 +7,6 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 
 from fastapi import FastAPI
-from redis.asyncio import Redis
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from auth_service.api import health, internal, metrics
@@ -18,6 +17,7 @@ from auth_service.core import tracing
 from auth_service.core.background import stop_loops
 from auth_service.core.logging import setup_logging
 from auth_service.core.metrics import MetricsMiddleware
+from auth_service.core.redis_client import make_redis
 from auth_service.db.engine import Database
 from auth_service.services.cleanup import Retention, cleanup_loop
 from auth_service.services.device_lists import DeviceListCacheWriter
@@ -68,16 +68,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.sms = make_sms_sender(settings)
 
     # Like the DB pool, the Redis clients connect lazily (on the first command). Short timeouts: a
-    # dead Redis must turn into a quick 503 (or a skipped write), not a hanging request.
-    app.state.redis = Redis.from_url(settings.redis_url, socket_timeout=1, socket_connect_timeout=1)
+    # dead Redis must turn into a quick 503 (or a skipped write), not a hanging request. Both retry
+    # once on a dropped connection (core/redis_client.py).
+    app.state.redis = make_redis(settings.redis_url, timeout_seconds=1)
     # The Redis db shared with chat-service: revoked devices, device lists, sign-out pushes. Its
     # timeouts match the device-list write budget (DEVICE_LIST_WRITE_TIMEOUT_SECONDS, 200 ms): a
     # write step holds a database connection while it waits.
-    shared_timeout = settings.device_list_write_timeout_seconds
-    shared_redis = Redis.from_url(
-        settings.shared_redis_url,
-        socket_timeout=shared_timeout,
-        socket_connect_timeout=shared_timeout,
+    shared_redis = make_redis(
+        settings.shared_redis_url, timeout_seconds=settings.device_list_write_timeout_seconds
     )
     app.state.revoked = RevokedDevices(
         shared_redis, timedelta(seconds=settings.revoked_key_ttl_seconds)
