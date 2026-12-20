@@ -17,8 +17,8 @@ cluster). **auth only writes these keys; it never reads them.**
 Keys (the contract chat-service reads):
   revoked:device:<device_id>  "1", expires at revoked_at + REVOKED_KEY_TTL_SECONDS (17 min): by
                               then every access token of the device has expired anyway
-  revoked:synced              "1", rewritten by every pod each minute, expires after 3 minutes.
-                              Missing = Redis lost its data (restart, flush), not yet resynced
+(Until 2026-12 there was also a marker `revoked:synced`; chat-service no longer reads it, so it
+is no longer written.)
 
 How the Redis write follows the commit, with nothing for the caller to do:
   1. revoke_device() remembers the id in `session.info` (a dict SQLAlchemy keeps on every
@@ -29,7 +29,8 @@ How the Redis write follows the commit, with nothing for the caller to do:
   3. If the transaction is rolled back instead, the remembered ids are dropped: nothing is
      written.
 A failed write never fails the request: the resync loop rewrites the keys of every recent
-revocation each minute, which also refills Redis after a restart. Redis down: nothing is
+revocation each minute, which also refills Redis after a restart (each gateway pod's local
+revoked list relies on that rewrite). Redis down: nothing is
 published (chat-service accepts the risk).
 
 Sign-out push (ARCHITECTURE §5.1, phase 9): right after writing the key (also when that write
@@ -66,8 +67,6 @@ from auth_service.services.gateway_channel import push_close_device
 log = logging.getLogger(__name__)
 
 KEY_PREFIX = "revoked:device:"
-MARKER = "revoked:synced"
-MARKER_TTL_SECONDS = 180
 WRITE_TRIES = 3
 WRITE_BUDGET_SECONDS = 1.0  # all tries together, so a dead Redis can't pile up slow tasks
 PUSH_BUDGET_SECONDS = 1.0  # all sign-out pushes of one publish together, after the write
@@ -155,8 +154,8 @@ class RevokedDevices:
             SIGNOUT_PUSHES.labels("error").inc(len(left))
 
     async def resync(self, db: Database) -> int:
-        """Rewrite the key of every device revoked within the TTL, then the marker. Returns how
-        many keys were written. Raises RedisError (the loop logs it)."""
+        """Rewrite the key of every device revoked within the TTL. Returns how many keys were
+        written (0: nothing is sent to Redis). Raises RedisError (the loop logs it)."""
         now = datetime.now(UTC)
         async with db.session() as session:
             revoked = await repos.devices_revoked_since(session, now - self.ttl)
@@ -167,8 +166,7 @@ class RevokedDevices:
                 if expires_ms > 0:
                     pipe.set(device_key(device_id), "1", px=expires_ms)
                     written += 1
-            pipe.set(MARKER, "1", ex=MARKER_TTL_SECONDS)  # last: the keys are in place first
-            await pipe.execute()
+            await pipe.execute()  # an empty pipeline sends nothing
         return written
 
 
