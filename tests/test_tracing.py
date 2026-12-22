@@ -202,6 +202,11 @@ async def test_the_internal_token_is_never_traced_logged_or_counted(
         # an unknown user: 404 unknown_user (the token was accepted)
         assert (await c.get(path, headers={"X-Internal-Token": token})).status_code == 404
         assert (await c.get(path, headers={"X-Internal-Token": token + "x"})).status_code == 401
+        user_path = path.removesuffix("/devices")
+        assert (await c.get(user_path, headers={"X-Internal-Token": token})).status_code == 404
+        assert (
+            await c.get(user_path, headers={"X-Internal-Token": token + "x"})
+        ).status_code == 401
         metrics = (await c.get("/metrics")).text
 
     spans = exporter.get_finished_spans()

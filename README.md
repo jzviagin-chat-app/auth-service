@@ -404,6 +404,7 @@ and mobile apps don't handle cookies well. Why not one long-lived JWT: it can't 
 | GET | `/healthz`, `/auth/healthz` | – | Health checks ✅ |
 | GET | `/metrics` | – (inside the cluster only) | Prometheus metrics ✅ |
 | GET | `/internal/users/{user_id}/devices` | `X-Internal-Token` (inside the cluster only) | A user's active device ids, for chat-service ✅ |
+| GET | `/internal/users/{user_id}` | `X-Internal-Token` (inside the cluster only) | Does this user exist, for chat-service ✅ |
 | POST | `/auth/otp/request` | – | Send an SMS code ✅. Same `202` for every number, registered or not. Rate limited (below) |
 | POST | `/auth/otp/verify` | – | Check the code → logged in, or registration required ✅ |
 | POST | `/auth/register` | registration token | New number: display name → user + device + token ✅ |
@@ -521,6 +522,16 @@ here (like `/metrics`), and not in the API docs.
 | `422 invalid_request` | `user_id` isn't a UUID |
 | `429 {"error": "rate_limited", "message", "retry_after_seconds": 1}` + `Retry-After: 1` | More than `INTERNAL_DEVICE_LOAD_MAX_PER_SECOND` (50) loads this second on this pod (checked after the token). In memory on purpose: it matters most when Redis is down |
 
+**`GET /internal/users/{user_id}`** (header `X-Internal-Token`; for chat-service before it creates a
+conversation). Same guard as the devices endpoint (one shared per-pod limit). Reads Postgres only: no
+Redis, no lock, no key written.
+
+| Answer | When |
+|---|---|
+| `200 {"user_id": "…", "status": "active"}` | The user exists; `status` is `active` or `blocked`. An object, so profile fields can be added later |
+| `404 unknown_user` | No user with this id |
+| `401` / `422` / `429` | As for the devices endpoint |
+
 The token is never logged, traced or counted (`test_the_internal_token_is_never_traced_logged_or_counted`).
 
 **Client IP:** `request.client.host` comes from `X-Forwarded-For`, believed only from `TRUSTED_PROXIES`
@@ -608,7 +619,7 @@ values). Migrations (`alembic`, the `migrate` init container) need only `DATABAS
 | `REVOKED_KEY_TTL_SECONDS` / `REVOKED_SYNC_INTERVAL_SECONDS` | `1020` / `60` | A revoked device's key lives 17 min after the revocation / how often every pod rewrites recent keys (and dirty device lists) |
 | `DEVICE_LIST_WRITE_TIMEOUT_SECONDS` | `0.2` | How long the write step after a device change waits for Redis before leaving it to the loop (also the shared Redis client's socket timeouts) |
 | `INTERNAL_API_TOKENS` | **required** (at least one) | Passwords for `/internal/*` (JSON list, from a Secret). A list so one can be rotated: add the new one, switch chat-service, remove the old |
-| `INTERNAL_DEVICE_LOAD_MAX_PER_SECOND` | `50` | Device-list loads per second per pod through `/internal/users/{id}/devices` |
+| `INTERNAL_DEVICE_LOAD_MAX_PER_SECOND` | `50` | Calls per second per pod to all `/internal/*` endpoints together (one counter) |
 | `OTP_PEPPER` | – | Secret key for code hashes (Secret `auth-otp`). Unset → `otp/request` answers 503 |
 | `TRUSTED_PROXIES` | `["10.42.0.0/16"]` | Who may set `X-Forwarded-For` (JSON list) |
 | `OTP_TTL_SECONDS` / `OTP_RESEND_COOLDOWN_SECONDS` | `300` / `60` | Code lifetime / resend cooldown |

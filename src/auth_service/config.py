@@ -130,11 +130,12 @@ class Settings(BaseSettings):
     # over); the reply waits for it, holding a database connection.
     device_list_write_timeout_seconds: PositiveFloat = 0.2
     # REQUIRED, at least one. Passwords chat-service sends in X-Internal-Token to
-    # GET /internal/users/{id}/devices (JSON list; Secret in the cluster). A list so a password
+    # the /internal/* endpoints (JSON list; Secret in the cluster). A list so a password
     # can be rotated: add the new one, switch chat-service, remove the old one.
     internal_api_tokens: list[SecretStr] = Field(min_length=1)
-    # Device-list loads per second per pod through that endpoint; beyond: 429. Kept in memory on
-    # purpose: it matters most when Redis is down and every list must come from Postgres.
+    # Calls per second per pod to all /internal/* endpoints together (one counter); beyond: 429.
+    # Kept in memory on purpose: it matters most when Redis is down and every answer must come
+    # from Postgres.
     internal_device_load_max_per_second: PositiveInt = 50
 
     # Which SMS provider sends the codes. Each one has its own settings block (above).

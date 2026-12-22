@@ -618,6 +618,53 @@ class TestInternalEndpoint:
         assert r.status_code == 404
 
 
+async def user_get(app: FastAPI, user_id: str, token: str | None = NEW_TOKEN) -> tuple[int, Any]:
+    headers = {"X-Internal-Token": token} if token is not None else {}
+    async with http(app) as c:
+        r = await c.get(f"/internal/users/{user_id}", headers=headers)
+    return r.status_code, r.json()
+
+
+@needs_db
+@needs_redis
+@pytest.mark.usefixtures("tokens_set")
+class TestUserEndpoint:
+    async def test_active_and_blocked_users(self, app: FastAPI) -> None:
+        user_id = await new_user(app)
+        assert await user_get(app, str(user_id)) == (
+            200,
+            {"user_id": str(user_id), "status": "active"},
+        )
+        async with app.state.db.session() as s:
+            await s.execute(update(User).where(User.id == user_id).values(status="blocked"))
+            await s.commit()
+        assert (await user_get(app, str(user_id)))[1]["status"] == "blocked"
+
+    async def test_unknown_user_is_404_and_writes_no_key(self, app: FastAPI) -> None:
+        user_id = str(uuid.uuid7())
+        status, err = await user_get(app, user_id)
+        assert (status, err) == (404, {"error": "unknown_user", "message": "No user with this id"})
+        assert await cached(app, user_id) is None
+
+    async def test_wrong_or_missing_token_and_bad_id(self, app: FastAPI) -> None:
+        user_id = str(await new_user(app))
+        for uid in (user_id, str(uuid.uuid7())):
+            for token in (None, "wrong"):
+                status, err = await user_get(app, uid, token)
+                assert (status, err["error"]) == (401, "unauthorized")
+        status, err = await user_get(app, "not-a-uuid")
+        assert (status, err["error"]) == (422, "invalid_request")
+
+    async def test_shares_the_load_limit_with_the_devices_endpoint(
+        self, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr("auth_service.api.internal.time.monotonic", lambda: 500.0)
+        app.state.internal_limit = PerSecondLimit(1)
+        user_id = str(uuid.uuid7())
+        assert (await internal_get(app, user_id))[0] == 404
+        assert (await user_get(app, user_id))[0] == 429
+
+
 def test_internal_endpoint_is_not_in_the_api_docs(monkeypatch: pytest.MonkeyPatch) -> None:
     from auth_service.main import create_app
 

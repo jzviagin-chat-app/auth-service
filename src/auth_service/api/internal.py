@@ -1,23 +1,28 @@
 """Endpoints for the other services, inside the cluster only (like /metrics: not under /auth, and
 the ingress sends only /auth/* here). Hidden from the API docs.
 
-GET /internal/users/{user_id}/devices   (header X-Internal-Token)
+Protection, the same for every endpoint here (check_internal_caller), in this order:
+  X-Internal-Token  one of INTERNAL_API_TOKENS (compared in constant time; the setting is required,
+                    so the endpoints are never open); missing or wrong -> 401. The header is never
+                    logged, traced or counted.
+  50 calls / s      per pod, ONE counter shared by all endpoints here, in memory
+                    (INTERNAL_DEVICE_LOAD_MAX_PER_SECOND); beyond -> 429 with Retry-After: 1.
+                    In memory on purpose: it matters most when Redis is down and every answer
+                    must come from Postgres.
+  A malformed user_id -> 422 invalid_request.
+
+GET /internal/users/{user_id}/devices
     -> 200 {"device_ids": [...]}: the user's active devices, oldest first ([] when none)
     -> 404 {"error": "unknown_user"}: no such user; the key is deleted, never written as []
+    chat-service calls it when `devices:<user_id>` is missing from the shared Redis
+    (services/device_lists.py). It reads the list under the user's lock, writes the key (the same
+    write step as after a device change) and returns the list, also when the Redis write fails.
 
-chat-service calls it when `devices:<user_id>` is missing from the shared Redis
-(services/device_lists.py). It reads the list under the user's lock, writes the key (the same
-write step as after a device change) and returns the list, also when the Redis write fails.
-"No such user" and "no devices" differ on purpose: chat-service refuses to start a conversation
-with an unknown user.
-
-Protection, in this order:
-  X-Internal-Token  one of INTERNAL_API_TOKENS (compared in constant time; the setting is required,
-                    so the endpoint is never open); missing or wrong -> 401. The header is never
-                    logged, traced or counted.
-  50 loads / s      per pod, in memory (INTERNAL_DEVICE_LOAD_MAX_PER_SECOND); beyond -> 429 with
-                    Retry-After: 1. In memory on purpose: it matters most when Redis is down and
-                    every list must come from Postgres.
+GET /internal/users/{user_id}
+    -> 200 {"user_id": "...", "status": "active" | "blocked"}
+    -> 404 {"error": "unknown_user"}: no such user
+    chat-service's "does this user exist?" check (create_conversation refuses unknown users).
+    Reads Postgres only: no lock, no Redis. Later grows into "profile by id" (display_name, ...).
 """
 
 import hmac
@@ -31,6 +36,7 @@ from pydantic import BaseModel
 from auth_service.api.deps import DbSession, DeviceListCacheWriterDep
 from auth_service.api.errors import ApiError
 from auth_service.config import get_settings
+from auth_service.services.users import find_user
 
 router = APIRouter(prefix="/internal", tags=["internal"], include_in_schema=False)
 
@@ -72,7 +78,7 @@ async def check_internal_caller(
         raise ApiError(
             429,
             "rate_limited",
-            "Too many device-list loads; try again shortly",
+            "Too many internal calls; try again shortly",
             headers={"Retry-After": "1"},
             extra={"retry_after_seconds": 1},
         )
@@ -93,3 +99,17 @@ async def user_devices(
     if device_ids is None:
         raise ApiError(404, "unknown_user", "No user with this id")
     return DeviceIdsOut(device_ids=device_ids)
+
+
+class UserOut(BaseModel):
+    user_id: uuid.UUID
+    status: str
+
+
+@router.get("/users/{user_id}", dependencies=[InternalCaller])
+async def user(user_id: uuid.UUID, db: DbSession) -> UserOut:
+    """Does this user exist? (chat-service, before it creates a conversation.)"""
+    found = await find_user(db, user_id)
+    if found is None:
+        raise ApiError(404, "unknown_user", "No user with this id")
+    return UserOut(user_id=found.id, status=found.status)
