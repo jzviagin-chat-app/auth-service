@@ -199,7 +199,8 @@ async def test_the_internal_token_is_never_traced_logged_or_counted(
     get_settings.cache_clear()
     path = "/internal/users/0193a2b4-0000-7000-8000-000000000001/devices"
     async with http(traced) as c:
-        assert (await c.get(path, headers={"X-Internal-Token": token})).status_code == 200
+        # an unknown user: 404 unknown_user (the token was accepted)
+        assert (await c.get(path, headers={"X-Internal-Token": token})).status_code == 404
         assert (await c.get(path, headers={"X-Internal-Token": token + "x"})).status_code == 401
         metrics = (await c.get("/metrics")).text
 

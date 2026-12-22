@@ -7,6 +7,9 @@ keep, in the shared Redis (SHARED_REDIS_URL, db 2 in the cluster):
                       oldest first, e.g. ["0193…","0193…"]; [] when there are none. Written with
                       EX 86400 (chat-service reads it with GETEX … EX 86400, so a list in use
                       never expires). Missing: chat-service asks GET /internal/users/{id}/devices.
+                      Only for a user that exists: for an unknown (or deleted) user the key is
+                      deleted, never written as [], so chat-service can tell "no such user" (no key,
+                      and the endpoint answers 404) from "a user with no devices" ([]).
 
 A blocked user's devices are listed as usual: blocking doesn't sign devices out.
 
@@ -19,9 +22,10 @@ The rules that keep the key right (Postgres is the truth, the key a copy):
   2. In the same transaction the change inserts a `device_cache_dirty` row for the user.
   3. After the commit, before replying, the **write step** (`DeviceListCacheWriter.write`): a
      new short transaction takes the lock, reads the active ids fresh, SETs the key (200 ms at most,
-     behind a circuit breaker), and on success deletes the dirty row. A Redis failure keeps the
-     dirty row and never fails the request: the per-minute loop (`rewrite_dirty`) retries every
-     dirty user.
+     behind a circuit breaker), and on success deletes the dirty row. If the user doesn't exist
+     (deleted, or an id chat-service asked about), it DELetes the key instead, the same way. A
+     Redis failure keeps the dirty row and never fails the request: the per-minute loop
+     (`rewrite_dirty`) retries every dirty user.
   Under the lock the read always sees the latest committed change, so whichever write comes last
   writes the newest list. Why the change takes the lock too: without it, a write step could read
   the list, then a change commit and insert its dirty row (already there, so nothing new), then
@@ -52,7 +56,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Literal, NamedTuple
 
 from circuitbreaker import CircuitBreaker, CircuitBreakerError
 from redis.asyncio import Redis
@@ -82,6 +86,13 @@ def device_list_value(device_ids: list[uuid.UUID]) -> str:
     return json.dumps([str(d) for d in device_ids], separators=(",", ":"))
 
 
+class WriteResult(NamedTuple):
+    """What the write step found and did."""
+
+    device_ids: list[uuid.UUID] | None  # the active device ids ([] = none); None = no such user
+    written: bool  # Redis now matches Postgres (the key set, or deleted for no user)
+
+
 class DeviceListCacheWriter:
     """Writes the device-list cache in the shared Redis (SHARED_REDIS_URL, required): reads a
     user's active devices from Postgres (the truth) and writes them to `devices:<user_id>`. It
@@ -89,8 +100,9 @@ class DeviceListCacheWriter:
     (`app.state.device_list_cache_writer`, created in main.lifespan), because the circuit breaker
     below must remember failures across requests.
 
-    The Redis SET sits behind a circuit breaker (the `circuitbreaker` library), one per instance:
-    after BREAKER_FAILURES failures in a row (error or timeout) it opens, and for
+    The Redis SET (or DEL, for a user that doesn't exist) sits behind a circuit breaker (the
+    `circuitbreaker` library), one per instance: after BREAKER_FAILURES failures in a row (error
+    or timeout) it opens, and for
     BREAKER_RECOVERY_SECONDS every write is skipped without touching Redis. Then calls go through
     again (half-open): the first success closes it, a failure opens it for another round. Why: each
     write step holds a database connection (and the user's lock) while it waits for Redis; with
@@ -109,28 +121,36 @@ class DeviceListCacheWriter:
         )
         # Decorating a bound method per instance (not the class), so each instance (each test
         # app) has its own breaker state.
-        self._guarded_set = self.breaker(self._set)
+        self._guarded_store = self.breaker(self._store)
 
-    async def _set(self, user_id: uuid.UUID, device_ids: list[uuid.UUID]) -> None:
+    async def _store(self, user_id: uuid.UUID, device_ids: list[uuid.UUID] | None) -> None:
+        """SET the user's list, or DEL the key when the user doesn't exist (None)."""
+        key = device_list_key(user_id)
         async with asyncio.timeout(self.write_timeout_seconds):
-            await self.redis.set(
-                device_list_key(user_id), device_list_value(device_ids), ex=KEY_TTL_SECONDS
-            )
+            if device_ids is None:
+                await self.redis.delete(key)
+            else:
+                await self.redis.set(key, device_list_value(device_ids), ex=KEY_TTL_SECONDS)
 
     async def write(
         self, session: AsyncSession, user_id: uuid.UUID, trigger: Trigger
-    ) -> tuple[list[uuid.UUID], bool]:
+    ) -> WriteResult:
         """Rule 3, the write step, in a new transaction on `session` (any earlier one must be
-        committed). Returns the active device ids and whether the key was written. A Redis failure
-        (or an open breaker) is logged and counted, never raised; a Postgres failure raises."""
+        committed). Writes the user's active device ids to the key; for a user that doesn't exist,
+        deletes the key instead (never `[]`: that would read as "a user with no devices", and a
+        stale list of a deleted user would live on, since chat-service renews its TTL on every
+        read). A Redis failure (or an open breaker) is logged and counted, never raised; a
+        Postgres failure raises."""
         await repos.lock_user_devices(session, user_id)
-        device_ids = await repos.active_device_ids(session, user_id)
+        device_ids: list[uuid.UUID] | None = None
+        if await repos.user_exists(session, user_id):
+            device_ids = await repos.active_device_ids(session, user_id)
         try:
-            await self._guarded_set(user_id, device_ids)
+            await self._guarded_store(user_id, device_ids)
         except CircuitBreakerError:
             await session.rollback()  # Redis wasn't touched; the dirty row (if any) stays
             DEVICE_LIST_WRITES.labels(trigger, "skipped").inc()
-            return device_ids, False
+            return WriteResult(device_ids, written=False)
         except RedisError, TimeoutError:
             await session.rollback()  # the dirty row (if any) stays for the loop
             log.warning(
@@ -138,11 +158,11 @@ class DeviceListCacheWriter:
                 extra={"user_id": str(user_id), "trigger": trigger},
             )
             DEVICE_LIST_WRITES.labels(trigger, "error").inc()
-            return device_ids, False
-        await repos.clear_device_cache_dirty(session, user_id)
+            return WriteResult(device_ids, written=False)
+        await repos.clear_device_cache_dirty(session, user_id)  # (none for a missing user)
         await session.commit()
         DEVICE_LIST_WRITES.labels(trigger, "ok").inc()
-        return device_ids, True
+        return WriteResult(device_ids, written=True)
 
     async def rewrite_dirty(self, db: Database) -> int:
         """The loop's part (services/revocation.resync_loop): rewrite the oldest dirty users'
@@ -154,8 +174,8 @@ class DeviceListCacheWriter:
         written = 0
         for user_id in user_ids:
             async with db.session() as session:
-                _, ok = await self.write(session, user_id, "loop")
-            if not ok:
+                result = await self.write(session, user_id, "loop")
+            if not result.written:
                 break
             written += 1
         return written

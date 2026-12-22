@@ -100,6 +100,14 @@ async def cached(app: FastAPI, user_id: str) -> list[str] | None:
     return None if raw is None else json.loads(raw)
 
 
+async def new_user(app: FastAPI, phone: str = "+972501112299") -> uuid.UUID:
+    """A user with no devices (inserted directly)."""
+    async with app.state.db.session() as s:
+        user = await repos.insert_user(s, phone_e164=phone, display_name="N")
+        await s.commit()
+        return user.id
+
+
 async def dirty_users(app: FastAPI) -> list[str]:
     return [str(r.user_id) for r in await rows(app, DeviceCacheDirty)]
 
@@ -280,6 +288,46 @@ class TestRedisFailures:
 
 @needs_db
 @needs_redis
+class TestNoKeyForAMissingUser:
+    """devices:<id> is never written for a user that doesn't exist, by any trigger: a key (even
+    []) reads as "this user exists" to chat-service."""
+
+    async def test_a_user_deleted_inside_device_change_loses_the_key(self, app: FastAPI) -> None:
+        user_id, device_id = ids(app, await logged_in(app))
+        assert await cached(app, user_id) == [device_id]
+        uid = uuid.UUID(user_id)
+        async with (
+            app.state.db.session() as s,
+            device_change(s, app.state.device_list_cache_writer, uid),
+        ):
+            await s.execute(delete(User).where(User.id == uid))
+        assert await cached(app, user_id) is None  # deleted, not []
+
+    async def test_the_loop_writes_no_key_for_a_user_gone_meanwhile(
+        self, app: FastAPI, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The loop reads the dirty users, then one is deleted before its turn (the FK cascade
+        # removes its dirty row, but the loop already has the id).
+        user_id, _ = ids(app, await logged_in(app))
+        gone = uuid.uuid7()
+        await app.state.device_list_cache_writer.redis.set(device_list_key(gone), "[]")
+
+        async def stale_dirty_list(session: Any, limit: int) -> list[uuid.UUID]:
+            return [gone, uuid.UUID(user_id)]
+
+        monkeypatch.setattr(repos, "device_cache_dirty_users", stale_dirty_list)
+        assert await app.state.device_list_cache_writer.rewrite_dirty(app.state.db) == 2
+        assert await cached(app, str(gone)) is None
+        assert await cached(app, user_id) is not None
+
+    async def test_the_write_step_reports_no_user(self, app: FastAPI) -> None:
+        async with app.state.db.session() as s:
+            result = await app.state.device_list_cache_writer.write(s, uuid.uuid7(), "loop")
+        assert result == (None, True)
+
+
+@needs_db
+@needs_redis
 async def test_the_write_step_waits_for_a_change_in_progress(app: FastAPI) -> None:
     """A change holds the user's lock until it commits; a write meanwhile waits, then reads the
     committed list (so the last write always has the newest list)."""
@@ -351,10 +399,10 @@ class TestCircuitBreaker:
         self, app: FastAPI, broken_set: list[int], clock: list[float]
     ) -> None:
         writer = app.state.device_list_cache_writer
-        uid = uuid.uuid7()
+        uid = await new_user(app)
         for _ in range(3):
             async with app.state.db.session() as s:
-                assert (await writer.write(s, uid, "loop"))[1] is False
+                assert (await writer.write(s, uid, "loop")).written is False
         assert broken_set[0] == 3
         assert writer.breaker.opened
 
@@ -374,7 +422,7 @@ class TestCircuitBreaker:
         user_id, device_id = ids(app, body)
         for _ in range(3):
             async with app.state.db.session() as s:
-                await app.state.device_list_cache_writer.write(s, uuid.uuid7(), "loop")
+                await app.state.device_list_cache_writer.write(s, uuid.UUID(user_id), "loop")
         calls = broken_set[0]
         assert await internal_get(app, user_id) == (200, {"device_ids": [device_id]})
         assert broken_set[0] == calls
@@ -391,7 +439,7 @@ class TestCircuitBreaker:
             raise RedisConnectionError("down")
 
         monkeypatch.setattr(writer.redis, "set", broken)
-        uid = uuid.uuid7()
+        uid = await new_user(app)
         for _ in range(3):
             async with app.state.db.session() as s:
                 await writer.write(s, uid, "loop")
@@ -405,7 +453,7 @@ class TestCircuitBreaker:
         clock[0] += 1  # past the recovery time: the next call is a trial
         monkeypatch.setattr(writer.redis, "set", real_set)  # Redis is back
         async with app.state.db.session() as s:
-            assert (await writer.write(s, uid, "loop"))[1] is True
+            assert (await writer.write(s, uid, "loop")).written is True
         assert writer.breaker.closed
         assert await cached(app, str(uid)) == []
 
@@ -413,7 +461,7 @@ class TestCircuitBreaker:
         self, app: FastAPI, broken_set: list[int], clock: list[float]
     ) -> None:
         writer = app.state.device_list_cache_writer
-        uid = uuid.uuid7()
+        uid = await new_user(app)
         for _ in range(3):
             async with app.state.db.session() as s:
                 await writer.write(s, uid, "loop")
@@ -422,6 +470,29 @@ class TestCircuitBreaker:
             await writer.write(s, uid, "loop")  # the trial fails
         assert broken_set[0] == 4
         assert writer.breaker.opened
+
+    async def test_a_missing_users_delete_goes_through_the_breaker(
+        self, app: FastAPI, monkeypatch: pytest.MonkeyPatch, clock: list[float]
+    ) -> None:
+        writer = app.state.device_list_cache_writer
+        calls = [0]
+
+        async def broken(*args: Any, **kwargs: Any) -> None:
+            calls[0] += 1
+            raise RedisConnectionError("down")
+
+        monkeypatch.setattr(writer.redis, "delete", broken)
+        errors = value("auth_device_list_writes_total", trigger="loop", result="error")
+        for _ in range(3):
+            async with app.state.db.session() as s:
+                assert await writer.write(s, uuid.uuid7(), "loop") == (None, False)
+        assert value("auth_device_list_writes_total", trigger="loop", result="error") == (
+            errors + 3
+        )
+        assert writer.breaker.opened
+        async with app.state.db.session() as s:
+            assert await writer.write(s, uuid.uuid7(), "loop") == (None, False)
+        assert calls[0] == 3  # open: Redis wasn't touched
 
     async def test_each_app_has_its_own_breaker(self, app: FastAPI) -> None:
         from auth_service.services.device_lists import DeviceListCacheWriter
@@ -466,12 +537,35 @@ class TestInternalEndpoint:
         )
 
     async def test_both_tokens_work_during_a_rotation(self, app: FastAPI) -> None:
-        user_id = str(uuid.uuid7())
-        assert (await internal_get(app, user_id, OLD_TOKEN))[0] == 200
-        assert (await internal_get(app, user_id, NEW_TOKEN))[0] == 200
+        user_id = str(uuid.uuid7())  # unknown: 404 (not 401) shows the token was accepted
+        assert (await internal_get(app, user_id, OLD_TOKEN))[0] == 404
+        assert (await internal_get(app, user_id, NEW_TOKEN))[0] == 404
 
-    async def test_unknown_user_is_an_empty_list(self, app: FastAPI) -> None:
+    async def test_unknown_user_is_404_and_writes_no_key(self, app: FastAPI) -> None:
         user_id = str(uuid.uuid7())
+        status, err = await internal_get(app, user_id)
+        assert (status, err["error"]) == (404, "unknown_user")
+        assert err["message"]
+        assert await cached(app, user_id) is None
+
+    async def test_a_stale_key_of_an_unknown_user_is_deleted(self, app: FastAPI) -> None:
+        user_id = str(uuid.uuid7())
+        await app.state.device_list_cache_writer.redis.set(
+            device_list_key(uuid.UUID(user_id)), '["0193a2b4-0000-7000-8000-000000000001"]'
+        )
+        assert (await internal_get(app, user_id))[0] == 404
+        assert await cached(app, user_id) is None
+
+    async def test_a_user_with_no_active_devices_is_an_empty_list(self, app: FastAPI) -> None:
+        body = await logged_in(app)
+        user_id, _ = ids(app, body)
+        assert (await call(app, "POST", "/auth/logout", body["access_token"]))[0] == 204
+        await app.state.device_list_cache_writer.redis.delete(device_list_key(uuid.UUID(user_id)))
+        assert await internal_get(app, user_id) == (200, {"device_ids": []})
+        assert await cached(app, user_id) == []
+
+    async def test_a_user_who_never_had_a_device_is_an_empty_list(self, app: FastAPI) -> None:
+        user_id = str(await new_user(app))
         assert await internal_get(app, user_id) == (200, {"device_ids": []})
         assert await cached(app, user_id) == []
 
@@ -502,7 +596,7 @@ class TestInternalEndpoint:
     async def test_load_limit(self, app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr("auth_service.api.internal.time.monotonic", lambda: 500.0)
         app.state.internal_limit = PerSecondLimit(2)
-        user_id = str(uuid.uuid7())
+        user_id = str(await new_user(app))
         assert (await internal_get(app, user_id))[0] == 200
         assert (await internal_get(app, user_id, "wrong"))[0] == 401  # doesn't use up the limit
         assert (await internal_get(app, user_id))[0] == 200
