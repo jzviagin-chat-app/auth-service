@@ -112,6 +112,10 @@ async def delete_otp_challenges_created_before(session: AsyncSession, cutoff: da
 # ---- users / devices ----
 
 
+async def user_exists(session: AsyncSession, user_id: uuid.UUID) -> bool:
+    return bool(await session.scalar(select(exists().where(User.id == user_id))))
+
+
 async def get_user_by_phone(session: AsyncSession, phone_e164: str) -> User | None:
     result = await session.scalars(select(User).where(User.phone_e164 == phone_e164))
     return result.first()
@@ -275,11 +279,11 @@ async def lock_user_devices(session: AsyncSession, user_id: uuid.UUID) -> None:
 
 async def mark_device_cache_dirty(session: AsyncSession, user_id: uuid.UUID) -> None:
     """Called by device_change. Only for an existing user: one deleted in the same transaction
-    needs no row (its devices are gone, and the write step then writes `[]`)."""
-    user_exists = exists().where(User.id == user_id)
+    needs no row (its devices are gone, and the write step then deletes its key)."""
+    user_is_there = exists().where(User.id == user_id)
     await session.execute(
         insert(DeviceCacheDirty)
-        .from_select(["user_id"], select(literal(user_id)).where(user_exists))
+        .from_select(["user_id"], select(literal(user_id)).where(user_is_there))
         .on_conflict_do_nothing()
     )
 

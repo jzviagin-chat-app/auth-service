@@ -335,7 +335,9 @@ Example queries: `sum by (route) (rate(http_requests_total{app="auth"}[5m]))`,
 - **Device lists for chat-service** (`services/device_lists.py`, phase 9): `devices:<user_id>` in the
   shared Redis = a JSON array of the user's active device ids, oldest first (`[]` when none; a blocked
   user's devices are listed as usual), written with `EX 86400` (chat-service reads it with
-  `GETEX … EX 86400`). How it stays right:
+  `GETEX … EX 86400`). Only for a user that exists: for an unknown or deleted user the key is
+  deleted, never written as `[]` (to chat-service a key means "this user exists"). How it stays
+  right:
   - **one lock rule:** every transaction that touches a user's devices or refresh tokens (login,
     register, logout, removing a device, every token refresh, the write step below) first takes the
     user's lock, a Postgres advisory lock held until the transaction ends
@@ -359,12 +361,13 @@ Example queries: `sum by (route) (rate(http_requests_total{app="auth"}[5m]))`,
     (rows already signed out) is allowed anywhere;
   - after the commit, before replying, the **write step**: a new short transaction takes the lock,
     reads the active ids fresh, `SET`s the key (200 ms at most, `DEVICE_LIST_WRITE_TIMEOUT_SECONDS`) and
-    on success deletes the dirty row. Redis down or slow: the dirty row stays, a warning is logged, the
-    request still succeeds;
-  - a **circuit breaker** (the `circuitbreaker` library) guards that `SET`: after 3 failures in a row
-    it opens and for 5 s every write is skipped without touching Redis (counted as `skipped`; the dirty
-    row stays, the endpoint below still answers from Postgres); then calls go through again, the first
-    success closes it. Why: a write step holds a database connection while it waits, and a hanging
+    on success deletes the dirty row. If the user doesn't exist (deleted in the change, gone before
+    the loop's turn, or an unknown id asked for by the endpoint) it `DEL`s the key instead, the same
+    way. Redis down or slow: the dirty row stays, a warning is logged, the request still succeeds;
+  - a **circuit breaker** (the `circuitbreaker` library) guards that `SET` (or `DEL`): after 3
+    failures in a row it opens and for 5 s every write is skipped without touching Redis (counted as
+    `skipped`; the dirty row stays, the endpoint below still answers from Postgres); then calls go
+    through again, the first success closes it. Why: a write step holds a database connection while it waits, and a hanging
     Redis must not tie up the pool (10 connections per pod);
   - each minute the resync loop rewrites the oldest 500 dirty users the same way (it stops at the
     first Redis failure; next round goes on).
@@ -512,7 +515,8 @@ here (like `/metrics`), and not in the API docs.
 
 | Answer | When |
 |---|---|
-| `200 {"device_ids": ["…", "…"]}` | The user's active devices, oldest first; `[]` for an unknown user. Read under the user's lock and written to `devices:<user_id>` too (still 200 if that write fails) |
+| `200 {"device_ids": ["…", "…"]}` | The user's active devices, oldest first (`[]`: a user with no active devices). Read under the user's lock and written to `devices:<user_id>` too (still 200 if that write fails) |
+| `404 unknown_user` | No user with this id (never was, or deleted). No key is written; a stale `devices:<user_id>` is deleted |
 | `401 unauthorized` | `X-Internal-Token` missing or not one of `INTERNAL_API_TOKENS` (compared in constant time) |
 | `422 invalid_request` | `user_id` isn't a UUID |
 | `429 {"error": "rate_limited", "message", "retry_after_seconds": 1}` + `Retry-After: 1` | More than `INTERNAL_DEVICE_LOAD_MAX_PER_SECOND` (50) loads this second on this pod (checked after the token). In memory on purpose: it matters most when Redis is down |

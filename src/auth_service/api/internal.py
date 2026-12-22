@@ -2,11 +2,14 @@
 the ingress sends only /auth/* here). Hidden from the API docs.
 
 GET /internal/users/{user_id}/devices   (header X-Internal-Token)
-    -> 200 {"device_ids": [...]}: the user's active devices, oldest first; [] for an unknown user
+    -> 200 {"device_ids": [...]}: the user's active devices, oldest first ([] when none)
+    -> 404 {"error": "unknown_user"}: no such user; the key is deleted, never written as []
 
 chat-service calls it when `devices:<user_id>` is missing from the shared Redis
 (services/device_lists.py). It reads the list under the user's lock, writes the key (the same
 write step as after a device change) and returns the list, also when the Redis write fails.
+"No such user" and "no devices" differ on purpose: chat-service refuses to start a conversation
+with an unknown user.
 
 Protection, in this order:
   X-Internal-Token  one of INTERNAL_API_TOKENS (compared in constant time; the setting is required,
@@ -87,4 +90,6 @@ async def user_devices(
     user_id: uuid.UUID, db: DbSession, writer: DeviceListCacheWriterDep
 ) -> DeviceIdsOut:
     device_ids, _ = await writer.write(db, user_id, "endpoint")
+    if device_ids is None:
+        raise ApiError(404, "unknown_user", "No user with this id")
     return DeviceIdsOut(device_ids=device_ids)

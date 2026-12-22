@@ -224,7 +224,10 @@ class TestTheCheck:
         async with app.state.db.session() as s, device_change(s, writer, user_id):
             await write(s, user_id, device_id)
         assert change_writes == [user_id]  # the writer itself marked nothing
-        assert await cached(app, str(user_id)) == [str(d) for d in await active_ids(app, user_id)]
+        async with app.state.db.session() as s:
+            user_left = await repos.user_exists(s, user_id)
+        expected = [str(d) for d in await active_ids(app, user_id)] if user_left else None
+        assert await cached(app, str(user_id)) == expected  # a deleted user: no key at all
         assert await dirty_users(app) == []
 
     async def test_touching_other_columns_changes_nothing(
