@@ -121,6 +121,10 @@ async def get_user_by_phone(session: AsyncSession, phone_e164: str) -> User | No
     return result.first()
 
 
+async def get_user_by_id(session: AsyncSession, user_id: uuid.UUID) -> User | None:
+    return await session.get(User, user_id)
+
+
 async def insert_user(
     session: AsyncSession,
     *,
